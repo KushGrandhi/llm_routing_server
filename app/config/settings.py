@@ -27,6 +27,10 @@ class GatewaySettings(BaseSettings):
     gemini_api_key: Optional[str] = Field(default=None)
     groq_api_key: Optional[str] = Field(default=None)
     huggingface_api_key: Optional[str] = Field(default=None)
+    # OpenRouter passthrough (`openrouter/<id>` models); unset key = off
+    openrouter_api_key: Optional[str] = Field(default=None)
+    openrouter_model_allow: str = Field(default="", description="Globs, e.g. 'deepseek/*,*:free'; empty = all")
+    openrouter_timeout_seconds: int = Field(default=110, description="Keep below GUNICORN_TIMEOUT")
     
     # Cache Settings
     cache_enabled: bool = Field(default=True, description="Enable response caching")

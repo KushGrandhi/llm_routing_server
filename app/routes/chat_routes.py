@@ -2,12 +2,15 @@
 
 import hashlib
 import json
+import re
 import time
 
 from flask import Blueprint, request, jsonify, Response, current_app, stream_with_context
 
+from app.config.settings import get_gateway_settings
 from app.middleware.auth_middleware import require_api_key_authentication
 from app.services.metrics_service import metrics_service
+from app.services.openrouter import ProviderNotConfiguredError
 
 
 chat_blueprint = Blueprint("chat", __name__)
@@ -34,6 +37,29 @@ PASSTHROUGH_PARAMETERS = {
     "logit_bias",           # Token biasing
     "parallel_tool_calls",  # Parallel function calls
 }
+
+
+# Provider (LiteLLM) error statuses passed through to the caller; any other
+# provider status (401/403 = our key, 5xx, ...) becomes 502
+UPSTREAM_ERROR_TYPES = {
+    400: "invalid_request_error",
+    402: "insufficient_quota",
+    404: "not_found_error",
+    413: "invalid_request_error",
+    422: "invalid_request_error",
+    429: "rate_limit_error",
+}
+_SECRET_PATTERN = re.compile(r"(sk-[A-Za-z0-9_\-]{8,}|Bearer\s+\S+)")
+
+
+def _redact_secrets(message: str) -> str:
+    """Strip configured keys and key-shaped strings from an error message."""
+    settings = get_gateway_settings()
+    secrets = [value for name, value in settings.model_dump().items() if name.endswith("_api_key")]
+    for secret in secrets + settings.gateway_api_keys.split(","):
+        if isinstance(secret, str) and len(secret.strip()) >= 8:
+            message = message.replace(secret.strip(), "[redacted]")
+    return _SECRET_PATTERN.sub("[redacted]", message)
 
 
 def _get_api_key_hash() -> str:
@@ -121,7 +147,7 @@ def create_chat_completion():
 
         # Validate the model before any response starts, so streaming
         # requests get a 400 instead of a 200 that breaks mid-stream
-        model_error_message = None
+        model_error_message, unconfigured = None, False
         if model_name is not None and not isinstance(model_name, str):
             model_error_message = "model must be a string"
         else:
@@ -129,21 +155,23 @@ def create_chat_completion():
                 llm_router_service._resolve_model_identifier(model_name)
             except ValueError as unknown_model_error:
                 model_error_message = str(unknown_model_error)
+                unconfigured = isinstance(unknown_model_error, ProviderNotConfiguredError)
         if model_error_message is not None:
+            model_error_status = 503 if unconfigured else 400
             _log_error_request(
                 usage_tracker_service,
                 str(model_name),
-                400,
+                model_error_status,
                 model_error_message,
                 request_start_time
             )
             return jsonify({
                 "error": {
                     "message": model_error_message,
-                    "type": "invalid_request_error",
-                    "code": "invalid_model"
+                    "type": "service_unavailable_error" if unconfigured else "invalid_request_error",
+                    "code": "provider_not_configured" if unconfigured else "invalid_model"
                 }
-            }), 400
+            }), model_error_status
 
         # Track active requests
         effective_model = model_name or llm_router_service.default_model_name
@@ -202,20 +230,26 @@ def create_chat_completion():
         }), 400
     
     except Exception as unexpected_error:
+        # LiteLLM errors carry the provider's HTTP status; others are gateway bugs
+        error_status = getattr(unexpected_error, "status_code", None)
+        error_message = _redact_secrets(str(unexpected_error))
+        if type(error_status) is not int:
+            error_status, error_type, error_code = 500, "server_error", "internal_error"
+            error_message = f"Internal server error: {error_message}"
+        else:
+            error_status = error_status if error_status in UPSTREAM_ERROR_TYPES else 502
+            error_type = UPSTREAM_ERROR_TYPES.get(error_status, "upstream_error")
+            error_code = "provider_error"
         _log_error_request(
             current_app.usage_tracker,
             model_name,
-            500,
-            str(unexpected_error),
+            error_status,
+            error_message,
             request_start_time
         )
         return jsonify({
-            "error": {
-                "message": f"Internal server error: {str(unexpected_error)}",
-                "type": "server_error",
-                "code": "internal_error"
-            }
-        }), 500
+            "error": {"message": error_message, "type": error_type, "code": error_code}
+        }), error_status
 
 
 def _log_successful_request(
@@ -301,21 +335,23 @@ def _handle_streaming_response(
     
     effective_model = model_name or llm_router_service.default_model_name
     additional_params = additional_params or {}
+
+    # Opened (up to the first chunk) before the response starts, so a
+    # provider error there gets a real HTTP status instead of a 200
+    stream_generator = llm_router_service.generate_chat_completion(
+        messages=messages_list,
+        model=model_name,
+        temperature=temperature_value,
+        max_tokens=max_tokens_value,
+        stream=True,
+        **additional_params
+    )
     
     def generate_sse_stream():
         """Generator for SSE streaming."""
         total_completion_tokens = 0
         
         try:
-            stream_generator = llm_router_service.generate_chat_completion(
-                messages=messages_list,
-                model=model_name,
-                temperature=temperature_value,
-                max_tokens=max_tokens_value,
-                stream=True,
-                **additional_params
-            )
-            
             for chunk_data in stream_generator:
                 # Count tokens (approximate for streaming)
                 content = chunk_data.get("choices", [{}])[0].get("delta", {}).get("content", "")
@@ -351,7 +387,7 @@ def _handle_streaming_response(
         except Exception as stream_error:
             error_payload = {
                 "error": {
-                    "message": str(stream_error),
+                    "message": _redact_secrets(str(stream_error)),
                     "type": "stream_error"
                 }
             }

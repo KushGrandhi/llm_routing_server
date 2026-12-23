@@ -67,7 +67,7 @@ def reload_model_configuration():
         }), 500
 
 
-@models_blueprint.route("/models/<model_name>", methods=["GET"])
+@models_blueprint.route("/models/<path:model_name>", methods=["GET"])
 @require_api_key_authentication
 def get_model_details(model_name: str):
     """

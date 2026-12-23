@@ -195,6 +195,17 @@ They never fall back to another model, because vectors from different models can
 | `text-embedding-3-small` | OpenAI | Embeddings |
 | `gemini-embedding` | Google | Embeddings |
 | `qwen3-embedding`, `bge-m3` | Self-hosted (Ollama, vLLM, TEI, ...) | Open-weight embeddings |
+| `openrouter/<vendor>/<model>` | OpenRouter | Any OpenRouter chat model, no config needed |
+
+### OpenRouter models
+
+With `OPENROUTER_API_KEY` set, any OpenRouter chat model works as `openrouter/<OpenRouter id>` (e.g. `openrouter/deepseek/deepseek-chat`) without a registry entry; a registry entry with the same name wins. Without the key such requests get `503 provider_not_configured`.
+
+- No fallbacks, no response cache, no retries (each attempt may be billed). Timeout `OPENROUTER_TIMEOUT_SECONDS` (default 110); keep it below `GUNICORN_TIMEOUT` (a startup warning says so).
+- `GET /v1/models` appends OpenRouter's catalog, each entry with an `openrouter` field (name, context_length, pricing, modalities, max_completion_tokens, supported_parameters). Cached for an hour per worker and refreshed in the background (the old copy is served meanwhile); the first fetch waits at most 15 s; a failed fetch is retried after 60 s, and only registry models are listed until then.
+- Ids not in the catalog get 400 while it is available. `OPENROUTER_MODEL_ALLOW` (globs such as `deepseek/*,*:free`; empty = all) limits listing and chat. The paid `:online`, `:nitro` and `:floor` variants need a pattern naming them (e.g. `*:online`).
+- Usage and cost are recorded under the `openrouter/...` id (cost from the catalog's prices when LiteLLM has none; none for variable prices).
+- Provider errors keep their status for every model: 400, 402, 404, 413, 422, 429 pass through (keys stripped from messages), other provider failures return 502, also for streams failing before the first chunk.
 
 ---
 
@@ -265,7 +276,7 @@ POST /v1/embeddings
 GET /v1/models
 ```
 
-Returns all available models with their configurations.
+Returns all available models with their configurations (plus OpenRouter's catalog when enabled). `GET /v1/models/<id>` works for ids with slashes.
 
 ### Health Check
 
@@ -289,6 +300,7 @@ OPENAI_API_KEY=sk-...
 ANTHROPIC_API_KEY=sk-ant-...
 GEMINI_API_KEY=...
 GROQ_API_KEY=gsk_...
+OPENROUTER_API_KEY=sk-or-...        # optional: OpenRouter models as openrouter/<id>
 
 # Gateway authentication (for your apps/customers)
 GATEWAY_API_KEYS=key1,key2,key3
