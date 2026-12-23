@@ -119,19 +119,13 @@ class TestFallbackChain:
     """Tests for fallback chain building."""
     
     def test_builds_fallback_list(self, llm_router):
-        """Should build fallback model list."""
+        """Should list the model's own fallbacks, never itself."""
         model_config = llm_router.available_models["test-model"]
-        fallbacks = llm_router._build_fallback_model_list(model_config)
-        
-        assert len(fallbacks) == 1
-        assert "gemini/gemini-2.0-flash" in fallbacks
+        assert llm_router._fallback_model_names(model_config, "test-model") == ["fallback-model"]
     
     def test_includes_global_fallbacks(self, llm_router):
         """Should include global fallbacks."""
-        model_config = {"fallbacks": []}
-        fallbacks = llm_router._build_fallback_model_list(model_config)
-        
-        assert "gemini/gemini-2.0-flash" in fallbacks
+        assert llm_router._fallback_model_names({"fallbacks": []}) == ["fallback-model"]
 
 
 class TestAvailableModels:
@@ -201,7 +195,23 @@ class TestChatCompletion:
         
         assert call_kwargs["model"] == "gpt-4o"
         assert call_kwargs["messages"] == [{"role": "user", "content": "Hi"}]
-        assert "fallbacks" in call_kwargs
+        # The gateway walks the fallback chain itself (per-model kwargs)
+        assert "fallbacks" not in call_kwargs
+
+    @patch("app.services.llm_router.litellm")
+    def test_non_stream_falls_back_when_primary_fails(self, mock_litellm, llm_router):
+        """Should answer from the next fallback, reporting it as provider_model."""
+        mock_litellm.completion.side_effect = [ConnectionError("primary down"), _mock_completion_response()]
+
+        with patch("app.services.llm_router.completion_cost", return_value=0.001):
+            result = llm_router.generate_chat_completion(
+                messages=[{"role": "user", "content": "Hi"}],
+                model="test-model"
+            )
+
+        models_tried = [call.kwargs["model"] for call in mock_litellm.completion.call_args_list]
+        assert models_tried == ["gpt-4o", "gemini/gemini-2.0-flash"]
+        assert result["gateway_metadata"]["provider_model"] == "gemini/gemini-2.0-flash"
 
     @patch("app.services.llm_router.litellm")
     def test_omits_temperature_when_not_requested(self, mock_litellm, llm_router):
