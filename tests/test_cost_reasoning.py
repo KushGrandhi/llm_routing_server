@@ -291,3 +291,18 @@ def test_openrouter_usage_patch_applied_and_falls_back(client):
     with patch("litellm.types.utils.Usage", side_effect=TypeError("bad usage")):
         parsed = parser(OpenRouterChatCompletionStreamingHandler(iter([]), sync_stream=True), chunk)
     assert parsed.id == "g1"  # the unpatched parse, usage left out
+
+
+def test_custom_openai_stream_gets_no_injected_stream_options():
+    from types import SimpleNamespace
+    chunk = SimpleNamespace(id="c1", choices=[SimpleNamespace(
+        delta=SimpleNamespace(content="hi", role=None, tool_calls=None), finish_reason=None)])
+    flask_app = create_flask_application()  # config/models.yaml: local-llama is custom_openai
+    flask_app.usage_tracker.log_request = MagicMock()
+    with patch("litellm.completion", return_value=iter([chunk])) as completion:
+        _sse(_chat(flask_app.test_client(), "local-llama", stream=True))
+    assert "stream_options" not in completion.call_args.kwargs
+    flask_app.llm_router.available_models["local-llama"]["stream_usage"] = True
+    with patch("litellm.completion", return_value=iter([chunk])) as completion:
+        _sse(_chat(flask_app.test_client(), "local-llama", stream=True))
+    assert completion.call_args.kwargs["stream_options"] == {"include_usage": True}

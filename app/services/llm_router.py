@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 CHAT_MODE = "chat"
 EMBEDDING_MODE = "embedding"
 MODEL_MODES = {CHAT_MODE, EMBEDDING_MODE}
+# Providers whose streams accept stream_options.include_usage
+STREAM_USAGE_PROVIDERS = {"anthropic", "openai", "openrouter", "gemini", "vertex_ai"}
 
 
 def _override_rates(pricing: dict, prompt_tokens: int = 0) -> dict:
@@ -418,9 +420,12 @@ class LLMRouterService:
         # Add any extra params
         completion_kwargs.update(additional_params)
 
-        # Always ask for the final usage chunk: logging and cost need it
-        completion_kwargs.pop("stream_options", None)
-        if stream:
+        # Ask for the final usage chunk (logging and cost need it) from
+        # providers known to accept stream_options; others (custom_openai,
+        # local servers) only with `stream_usage: true` in their config
+        if not stream:
+            completion_kwargs.pop("stream_options", None)
+        elif model_config.get("provider") in STREAM_USAGE_PROVIDERS or model_config.get("stream_usage"):
             completion_kwargs["stream_options"] = {"include_usage": True}
 
         # With drop_params, the pinned LiteLLM drops `thinking` for Claude
