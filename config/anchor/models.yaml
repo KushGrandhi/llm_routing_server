@@ -55,8 +55,9 @@ models:
   - name: "gemini-flash"
     provider: "gemini"
     model_id: "gemini/gemini-3.8-flash"
-    # $0.75 / $3.75 / cache $0.075 through 2026-12-31; $1.50 / $7.50 / $0.15 from 2027-01-01
-    pricing: {prompt: 0.75, completion: 3.75, cache_read: 0.075, cache_write: 0.75}
+    # $0.75 / $3.75 / cache $0.075 through 2026-12-31; $1.50 / $7.50 / $0.15 from 2027-01-01.
+    # The 2027 prices already: over-reporting for a few days beats under-reporting after.
+    pricing: {prompt: 1.50, completion: 7.50, cache_read: 0.15, cache_write: 1.50}
     timeout_seconds: 60
     max_retries: 1
     cache_enabled: false

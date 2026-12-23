@@ -298,7 +298,7 @@ def test_models_carry_pricing(client):
          "long_context_threshold": 100_000, "long_prompt": 5e-07, "long_completion": 2.5e-06})
     # Gemini: Google's paid-tier prices (aistudio.google.com/docs/pricing, 2026-12-23)
     assert models["gemini-flash"]["pricing"] == pytest.approx(
-        {"prompt": 7.5e-07, "completion": 3.75e-06, "cache_read": 7.5e-08, "cache_write": 7.5e-07})
+        {"prompt": 1.5e-06, "completion": 7.5e-06, "cache_read": 1.5e-07, "cache_write": 1.5e-06})
     assert models["gemini-pro"]["pricing"] == pytest.approx(
         {"prompt": 2e-06, "completion": 1.2e-05, "cache_read": 2e-07, "cache_write": 2e-06,
          "long_context_threshold": 200_000, "long_prompt": 4e-06, "long_completion": 1.8e-05})
