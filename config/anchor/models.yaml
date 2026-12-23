@@ -10,6 +10,8 @@
 # - pricing: USD per million tokens, overriding LiteLLM's price map (Anthropic list prices,
 #   2026-12; cache_write is the 5-minute write, 1.25x input). Keys: prompt, completion,
 #   cache_read, cache_write, long_context_threshold (prompt tokens), long_prompt, long_completion.
+#   Gemini: paid-tier Standard prices from https://aistudio.google.com/docs/pricing (2026-12-23);
+#   cache writes bill as input (storage per hour isn't counted).
 # - adaptive_thinking: Claude 5.5 models reject thinking budget_tokens, so reasoning_effort is
 #   sent as adaptive thinking with output_config.effort.
 
@@ -53,6 +55,8 @@ models:
   - name: "gemini-flash"
     provider: "gemini"
     model_id: "gemini/gemini-3.8-flash"
+    # $0.75 / $3.75 / cache $0.075 through 2026-12-31; $1.50 / $7.50 / $0.15 from 2027-01-01
+    pricing: {prompt: 0.75, completion: 3.75, cache_read: 0.075, cache_write: 0.75}
     timeout_seconds: 60
     max_retries: 1
     cache_enabled: false
@@ -60,6 +64,8 @@ models:
   - name: "gemini-pro"
     provider: "gemini"
     model_id: "gemini/gemini-3.1-pro-preview"
+    pricing: {prompt: 2.00, completion: 12.00, cache_read: 0.20, cache_write: 2.00,
+              long_context_threshold: 200000, long_prompt: 4.00, long_completion: 18.00}
     timeout_seconds: 120
     max_retries: 1
     cache_enabled: false
@@ -68,6 +74,7 @@ models:
   - name: "gemini-4-hydrogen"
     provider: "gemini"
     model_id: "gemini/gemini-4-hydrogen"
+    pricing: {prompt: 1.50, completion: 7.50, cache_read: 0.075, cache_write: 1.50}
     timeout_seconds: 120
     max_retries: 1
     cache_enabled: true
@@ -75,6 +82,7 @@ models:
   - name: "gemini-4-neon"
     provider: "gemini"
     model_id: "gemini/gemini-4-neon"
+    pricing: {prompt: 3.00, completion: 15.00, cache_read: 0.15, cache_write: 3.00}
     timeout_seconds: 180
     max_retries: 1
     cache_enabled: true
@@ -82,6 +90,7 @@ models:
   - name: "gemini-4-carbon"
     provider: "gemini"
     model_id: "gemini/gemini-4-carbon"
+    pricing: {prompt: 4.00, completion: 20.00, cache_read: 0.20, cache_write: 4.00}
     timeout_seconds: 180
     max_retries: 1
     cache_enabled: true
@@ -89,6 +98,7 @@ models:
   - name: "gemini-4-argon"
     provider: "gemini"
     model_id: "gemini/gemini-4-argon"
+    # No pricing: not on Google's pricing page (2026-12-23); cost stays unknown
     timeout_seconds: 180
     max_retries: 1
     cache_enabled: true
@@ -98,6 +108,7 @@ models:
     mode: "embedding"
     provider: "gemini"
     model_id: "gemini/gemini-embedding-001"
+    pricing: {prompt: 0.15, completion: 0}
     passthrough_params: [task_type]
     timeout_seconds: 30
     max_retries: 2

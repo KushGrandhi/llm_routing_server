@@ -259,6 +259,8 @@ POST /v1/chat/completions
 | `reasoning_effort` | string | No | `low` / `medium` / `high`. Sent to OpenRouter as `reasoning.effort`, and to models with `adaptive_thinking: true` as adaptive thinking with `output_config.effort` |
 | `thinking` | object | No | Anthropic only (dropped for other providers, fallbacks included). `type` is `enabled` (with `budget_tokens` up to `MAX_THINKING_BUDGET_TOKENS`, default 64000), `disabled` or `adaptive` |
 
+Models with `adaptive_thinking: true` (Claude 5.5, which rejects `budget_tokens`) always get adaptive thinking: `reasoning_effort` becomes `output_config.effort`, and `thinking.budget_tokens` becomes an effort band (up to 4096 `low`, up to 16384 `medium`, above `high`). **Effort is capped at `high`**; `xhigh` and `max` can't be requested. `thinking: {"type": "disabled"}` omits `thinking`, so the model runs at its default. Unless the client sets `thinking.display`, it is `summarized`, so `reasoning_content` and `thinking_blocks` aren't empty.
+
 Reasoning comes back as `reasoning_content` (and, for Anthropic, signed `thinking_blocks`) on the message, or on stream deltas. In tool loops, send `thinking_blocks` back on the assistant message; Anthropic requires them.
 
 The gateway asks Anthropic, OpenAI, OpenRouter and Gemini/Vertex for streamed usage on every stream (other providers, e.g. `custom_openai` servers, only with `stream_usage: true` in their model config), so streams are logged with real tokens and cost; the usage chunk reaches the client only with `include_usage`.

@@ -25,6 +25,24 @@ MODEL_MODES = {CHAT_MODE, EMBEDDING_MODE}
 STREAM_USAGE_PROVIDERS = {"anthropic", "openai", "openrouter", "gemini", "vertex_ai"}
 
 
+def _to_adaptive_thinking(kwargs: dict) -> None:
+    """For `adaptive_thinking` models (Claude 5.5, which reject budget_tokens
+    and, on Opus, disabled thinking): thinking is adaptive, depth is
+    output_config.effort (low/medium/high), and reasoning is shown summarized
+    unless the client set `display`. LiteLLM would send reasoning_effort as
+    budget_tokens."""
+    thinking = kwargs.pop("thinking", None) or {}
+    effort = kwargs.pop("reasoning_effort", None)
+    if thinking.get("type") == "disabled" or not (thinking or effort):
+        return  # omitted: the model's default
+    budget = thinking.get("budget_tokens")
+    if effort is None and budget is not None:
+        effort = "low" if budget <= 4096 else "medium" if budget <= 16384 else "high"
+    kwargs["thinking"] = {"type": "adaptive", "display": thinking.get("display", "summarized")}
+    if effort:
+        kwargs["output_config"] = {"effort": effort}
+
+
 def _override_rates(pricing: dict, prompt_tokens: int = 0) -> dict:
     """USD per million tokens from a model's config `pricing`, for a request
     with `prompt_tokens` input tokens (cache reads and writes included).
@@ -430,14 +448,11 @@ class LLMRouterService:
 
         # With drop_params, the pinned LiteLLM drops `thinking` for Claude
         # models after 3.7, and `reasoning_effort` for OpenRouter (whose own
-        # param is `reasoning`). It maps reasoning_effort to budget_tokens,
-        # which Claude 5.5 models reject: `adaptive_thinking` models get
-        # adaptive thinking with output_config.effort instead.
+        # param is `reasoning`)
         provider = model_config.get("provider")
         if provider == "anthropic":
-            if model_config.get("adaptive_thinking") and "reasoning_effort" in completion_kwargs:
-                completion_kwargs.setdefault("thinking", {"type": "adaptive"})
-                completion_kwargs["output_config"] = {"effort": completion_kwargs.pop("reasoning_effort")}
+            if model_config.get("adaptive_thinking"):
+                _to_adaptive_thinking(completion_kwargs)
             allowed_params = [p for p in ("thinking", "output_config") if p in completion_kwargs]
             if allowed_params:
                 completion_kwargs["allowed_openai_params"] = allowed_params
@@ -459,12 +474,14 @@ class LLMRouterService:
         Anthropic's `thinking` sent to Gemini) and break sync streaming in the
         pinned version, so the gateway walks the chain itself. A stream counts
         as answered once its first chunk arrives; errors after that are not
-        retried, because part of the answer has already been sent.
+        retried, because part of the answer has already been sent. A 400 or
+        401 from the primary is raised at once; when every candidate fails,
+        the primary's error is raised.
 
         Returns (response or chunk iterator, litellm_model_id, model_config)
         of the candidate that answered.
         """
-        last_error = None
+        primary_error = None
         for candidate_name, litellm_model_id, model_config in candidates:
             try:
                 result = litellm.completion(**build_kwargs(candidate_name, litellm_model_id, model_config))
@@ -476,13 +493,17 @@ class LLMRouterService:
                         result = iter(())
                 return result, litellm_model_id, model_config
             except Exception as completion_error:
-                last_error = completion_error
+                if primary_error is None:
+                    primary_error = completion_error
+                    # The request itself is bad, or our key is: no fallback fixes that
+                    if getattr(completion_error, "status_code", None) in (400, 401):
+                        raise
                 logger.warning(
                     f"'{candidate_name}' failed before answering, "
                     f"trying next fallback: {completion_error}"
                 )
 
-        raise last_error
+        raise primary_error
     
     def _calculate_request_cost(
         self,

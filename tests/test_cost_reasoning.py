@@ -78,14 +78,18 @@ def provider():
     """Fake provider HTTP: set `.stream` (SSE events) or `.reply` (JSON); read `.sent`."""
     fake = MagicMock(sent=None)
 
-    fake.fail_models = ()
+    fake.fail = {}  # model -> HTTP status
+    fake.models_sent = []
 
     def post(self, url, data=None, json=None, headers=None, stream=False, **kwargs):
         import json as json_module
         fake.sent = json_module.loads(data) if data else json
         request = httpx.Request("POST", url)
-        if fake.sent["model"] in fake.fail_models:
-            return httpx.Response(500, json={"error": {"message": "down"}}, request=request)
+        fake.models_sent.append(fake.sent["model"])
+        if fake.sent["model"] in fake.fail:
+            return httpx.Response(fake.fail[fake.sent["model"]],
+                                  json={"type": "error", "error": {"type": "api_error", "message": "down"}},
+                                  request=request)
         if not stream:
             return httpx.Response(200, json=fake.reply, request=request)
         if "anthropic" in url:
@@ -138,7 +142,9 @@ def test_anthropic_stream_thinking_round_trip_and_usage_cost(client, provider):
     assert response.status_code == 200
     chunks = _sse(response)
 
-    assert provider.sent["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    # claude-haiku is adaptive_thinking: the budget becomes an effort band
+    assert provider.sent["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert provider.sent["output_config"] == {"effort": "low"}
     assert {"type": "thinking", "thinking": "t", "signature": "S0"} in provider.sent["messages"][1]["content"]
     assert "".join(_deltas(chunks, "reasoning_content")) == "hmm"
     assert {"type": "thinking", "thinking": "", "signature": "SIG"} in sum(_deltas(chunks, "thinking_blocks"), [])
@@ -179,7 +185,7 @@ def test_haiku_long_context_tier(client, provider):
 
 def test_non_stream_fallback_priced_as_the_model_that_answered(client, provider):
     provider.reply = ANTHROPIC_REPLY
-    provider.fail_models = ("claude-sonnet-5-5",)
+    provider.fail = {"claude-sonnet-5-5": 500}
     body = _chat(client, "claude-sonnet").get_json()
     assert provider.sent["model"] == "claude-haiku-5-5"
     assert body["usage"]["cost_usd"] == HAIKU_COST
@@ -194,7 +200,8 @@ def test_thinking_not_sent_to_non_anthropic_fallback(client):
         response = _chat(client, "claude-haiku", thinking={"type": "adaptive"})
     assert response.status_code == 200
     first, second = (call.kwargs for call in completion.call_args_list)
-    assert first["thinking"] == {"type": "adaptive"} and first["allowed_openai_params"] == ["thinking"]
+    assert first["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert first["allowed_openai_params"] == ["thinking"]
     assert second["model"] == "gemini/gemini-3.8-flash"
     assert "thinking" not in second and "allowed_openai_params" not in second
 
@@ -210,12 +217,55 @@ def test_anthropic_non_stream_reasoning_effort_is_adaptive(client, provider):
     provider.reply = ANTHROPIC_REPLY
     body = _chat(client, "claude-haiku", reasoning_effort="low").get_json()
     # Claude 5.5 models reject budget_tokens: adaptive thinking, effort in output_config
-    assert provider.sent["thinking"] == {"type": "adaptive"}
+    assert provider.sent["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert provider.sent["output_config"] == {"effort": "low"}
     message = body["choices"][0]["message"]
     assert message["content"] == "hi" and message["reasoning_content"] == "hmm"
     assert message["thinking_blocks"] == [{"type": "thinking", "thinking": "hmm", "signature": "SIG"}]
     assert body["usage"]["cost_usd"] == HAIKU_COST
+
+
+@pytest.mark.parametrize("budget, effort", [(1024, "low"), (4096, "low"), (8000, "medium"),
+                                            (16384, "medium"), (50000, "high")])
+def test_adaptive_models_map_thinking_budget_to_effort(client, provider, budget, effort):
+    provider.reply = ANTHROPIC_REPLY
+    _chat(client, "claude-sonnet", thinking={"type": "enabled", "budget_tokens": budget})
+    assert provider.sent["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert provider.sent["output_config"] == {"effort": effort}
+
+
+def test_adaptive_models_keep_client_display_and_omit_disabled(client, provider):
+    provider.reply = ANTHROPIC_REPLY
+    _chat(client, "claude-opus", thinking={"type": "adaptive", "display": "omitted"})
+    assert provider.sent["thinking"] == {"type": "adaptive", "display": "omitted"}
+    assert "output_config" not in provider.sent
+    _chat(client, "claude-opus", thinking={"type": "disabled"})
+    assert "thinking" not in provider.sent and "output_config" not in provider.sent
+
+
+def test_primary_400_and_401_are_not_cascaded(client, provider):
+    provider.reply = ANTHROPIC_REPLY
+    provider.fail = {"claude-sonnet-5-5": 400}
+    assert _chat(client, "claude-sonnet").status_code == 400
+    provider.fail = {"claude-sonnet-5-5": 401}
+    provider.models_sent.clear()
+    assert _chat(client, "claude-sonnet").status_code == 502  # our key: not the caller's error
+    assert "claude-haiku-5-5" not in provider.models_sent
+
+
+def test_all_candidates_failing_returns_the_primary_error(client, provider):
+    provider.fail = {"claude-sonnet-5-5": 429, "claude-haiku-5-5": 500}
+    response = _chat(client, "claude-sonnet")
+    assert "claude-haiku-5-5" in provider.models_sent
+    assert response.status_code == 429
+
+
+def test_gemini_cost_from_config_pricing(client):
+    reply = litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "ok"}}],
+                                  usage={"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100})
+    with patch("litellm.completion", return_value=reply):
+        body = _chat(client, "gemini-4-neon").get_json()
+    assert body["usage"]["cost_usd"] == round((1000 * 3.00 + 100 * 15.00) / 1e6, 6)
 
 
 def test_openrouter_stream_reasoning_and_usage_cost(client, provider):
@@ -246,7 +296,16 @@ def test_models_carry_pricing(client):
     assert models["claude-haiku"]["pricing"] == pytest.approx(
         {"prompt": 1e-07, "completion": 5e-07, "cache_read": 1e-08, "cache_write": 1.25e-07,
          "long_context_threshold": 100_000, "long_prompt": 5e-07, "long_completion": 2.5e-06})
-    assert models["gemini-flash"]["pricing"] is None  # not in LiteLLM's bundled map: unknown, not free
+    # Gemini: Google's paid-tier prices (aistudio.google.com/docs/pricing, 2026-12-23)
+    assert models["gemini-flash"]["pricing"] == pytest.approx(
+        {"prompt": 7.5e-07, "completion": 3.75e-06, "cache_read": 7.5e-08, "cache_write": 7.5e-07})
+    assert models["gemini-pro"]["pricing"] == pytest.approx(
+        {"prompt": 2e-06, "completion": 1.2e-05, "cache_read": 2e-07, "cache_write": 2e-06,
+         "long_context_threshold": 200_000, "long_prompt": 4e-06, "long_completion": 1.8e-05})
+    assert models["gemini-4-hydrogen"]["pricing"]["prompt"] == pytest.approx(1.5e-06)
+    assert models["gemini-4-carbon"]["pricing"]["completion"] == pytest.approx(2e-05)
+    assert models["gemini-4-argon"]["pricing"] is None  # not on Google's page: unknown, not free
+    assert models["gemini-embedding"]["pricing"]["prompt"] == pytest.approx(1.5e-07)
     assert models[R1]["pricing"] == {"prompt": 0.000001, "completion": 0.000002}
     assert models["openrouter/openrouter/auto"]["pricing"] is None
     assert client.get("/v1/models/claude-haiku").get_json()["pricing"]["completion"] == pytest.approx(5e-07)
