@@ -36,6 +36,9 @@ PASSTHROUGH_PARAMETERS = {
     "user",                 # End-user tracking
     "logit_bias",           # Token biasing
     "parallel_tool_calls",  # Parallel function calls
+    "reasoning_effort",     # Reasoning: low/medium/high
+    "thinking",             # Anthropic extended thinking
+    "stream_options",       # {"include_usage": true}: final usage chunk with cost_usd
 }
 
 
@@ -350,11 +353,13 @@ def _handle_streaming_response(
     def generate_sse_stream():
         """Generator for SSE streaming."""
         total_completion_tokens = 0
+        usage_data = {}  # the provider's, when stream_options.include_usage is set
         
         try:
             for chunk_data in stream_generator:
+                usage_data = chunk_data.get("usage") or usage_data
                 # Count tokens (approximate for streaming)
-                content = chunk_data.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                content = (chunk_data["choices"] or [{}])[0].get("delta", {}).get("content", "")
                 if content:
                     total_completion_tokens += len(content.split()) // 4 + 1
                 
@@ -366,9 +371,14 @@ def _handle_streaming_response(
             
             # Log streaming request (approximate tokens)
             latency_seconds = time.time() - request_start_time
+            prompt_tokens = usage_data.get("prompt_tokens", 0)
+            total_completion_tokens = usage_data.get("completion_tokens", total_completion_tokens)
             usage_tracker_service.log_request(
                 model_name=effective_model,
+                prompt_tokens=prompt_tokens,
                 completion_tokens=total_completion_tokens,
+                total_tokens=prompt_tokens + total_completion_tokens,
+                cost_usd=usage_data.get("cost_usd"),
                 latency_ms=int(latency_seconds * 1000),
                 status_code=200,
                 api_key_hash=_get_api_key_hash()
@@ -379,9 +389,9 @@ def _handle_streaming_response(
                 status="success",
                 cached=False,
                 latency_seconds=latency_seconds,
-                prompt_tokens=0,
+                prompt_tokens=prompt_tokens,
                 completion_tokens=total_completion_tokens,
-                cost_usd=None
+                cost_usd=usage_data.get("cost_usd")
             )
         
         except Exception as stream_error:

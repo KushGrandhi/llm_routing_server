@@ -55,16 +55,22 @@ def catalog_entry_extra(raw: dict) -> dict:
     }
 
 
-def cost_from_pricing(pricing: Optional[dict], usage) -> Optional[float]:
-    """Cost from OpenRouter's per-token USD prices; None when a price is
-    negative ("-1": varies, e.g. openrouter/auto) or missing."""
+def per_token_prices(pricing: Optional[dict]) -> Optional[dict]:
+    """OpenRouter's per-token USD price strings as floats; None when one is
+    negative ("-1": varies, e.g. openrouter/auto) or unreadable."""
     try:
-        prompt_price = float(pricing.get("prompt") or 0)
-        completion_price = float(pricing.get("completion") or 0)
-        if prompt_price < 0 or completion_price < 0:
-            return None
-        return round(usage.prompt_tokens * prompt_price + usage.completion_tokens * completion_price, 6)
+        prices = {key: float(pricing.get(key) or 0) for key in ("prompt", "completion")}
     except (AttributeError, TypeError, ValueError):
+        return None
+    return None if min(prices.values()) < 0 else prices
+
+
+def cost_from_pricing(pricing: Optional[dict], usage) -> Optional[float]:
+    """Cost from OpenRouter's per-token USD prices; None when unknown."""
+    prices = per_token_prices(pricing)
+    try:
+        return round(usage.prompt_tokens * prices["prompt"] + usage.completion_tokens * prices["completion"], 6)
+    except (AttributeError, TypeError):
         return None
 
 
