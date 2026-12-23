@@ -18,5 +18,6 @@ def setup_test_environment():
     os.environ["REQUEST_LOGGING_ENABLED"] = "false"
     os.environ["METRICS_ENABLED"] = "false"
     os.environ["LOG_LEVEL"] = "WARNING"
+    os.environ["OPENROUTER_API_KEY"] = ""  # feature off unless a test turns it on
     yield
 
