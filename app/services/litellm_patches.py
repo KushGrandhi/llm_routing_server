@@ -5,6 +5,7 @@ import importlib
 import logging
 
 import tiktoken
+from litellm.types.utils import Usage
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 # is enough: process_response looks it up as a global at call time.
 _BATCH_EMBED_MODULE = "litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_transformation"
 _FALLBACK_ENCODING = "cl100k_base"
+_OPENROUTER_MODULE = "litellm.llms.openrouter.chat.transformation"
 
 
 def _count_as_plain_text(text) -> int:
@@ -39,8 +41,38 @@ def _special_token_safe(token_counter):
     return safe_token_counter
 
 
+def _keep_openrouter_usage(chunk_parser):
+    @functools.wraps(chunk_parser)
+    def parser_keeping_usage(self, chunk):
+        parsed = chunk_parser(self, chunk)
+        if isinstance(chunk.get("usage"), dict):
+            parsed.usage = Usage(**chunk["usage"])
+        return parsed
+
+    parser_keeping_usage._gateway_keeps_usage = True
+    return parser_keeping_usage
+
+
 def apply_litellm_patches() -> None:
     """Idempotent; a no-op if the LiteLLM module layout differs."""
+    _patch_batch_embed_token_counter()
+    _patch_openrouter_stream_usage()
+
+
+def _patch_openrouter_stream_usage() -> None:
+    """LiteLLM's OpenRouter stream parser drops the final chunk's `usage`,
+    so streamed usage would be LiteLLM's own token estimate."""
+    try:
+        handler = importlib.import_module(_OPENROUTER_MODULE).OpenRouterChatCompletionStreamingHandler
+    except (ImportError, AttributeError):
+        handler = None
+    if handler is None:
+        logger.warning(f"{_OPENROUTER_MODULE} stream handler not found; usage patch skipped")
+    elif not getattr(handler.chunk_parser, "_gateway_keeps_usage", False):
+        handler.chunk_parser = _keep_openrouter_usage(handler.chunk_parser)
+
+
+def _patch_batch_embed_token_counter() -> None:
     try:
         module = importlib.import_module(_BATCH_EMBED_MODULE)
     except ImportError:
