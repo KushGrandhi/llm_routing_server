@@ -208,13 +208,15 @@ client.chat.completions.create(
 )
 ```
 
-- Streaming and tool calls work as with any other model. There are no fallbacks (you get the model you asked for) and no response cache.
-- `GET /v1/models` appends OpenRouter's catalog as `openrouter/...` entries with an extra `openrouter` field (`name`, `context_length`, `pricing`, modalities, `max_completion_tokens`, `supported_parameters`) for model pickers. The catalog is fetched on first use and cached for an hour per worker; if OpenRouter can't be reached, the registry models are still listed and requests still pass through.
-- Ids OpenRouter doesn't list are rejected with 400. Embeddings are not available through OpenRouter.
-- `OPENROUTER_MODEL_ALLOW` (optional, comma-separated globs such as `deepseek/*,anthropic/*,*:free`) limits which ids are listed and allowed; empty means all.
+- Streaming and tool calls work as with any other model. There are no fallbacks (you get the model you asked for), no response cache and no retries (each attempt may be billed).
+- Each request has `OPENROUTER_TIMEOUT_SECONDS` (default 110). Keep it below `GUNICORN_TIMEOUT` (anchor: 300).
+- `GET /v1/models` appends OpenRouter's catalog as `openrouter/...` entries with an extra `openrouter` field (`name`, `context_length`, `pricing`, modalities, `max_completion_tokens`, `supported_parameters`) for model pickers. The catalog is fetched on first use (a request waits at most 15 s for that first fetch) and cached for an hour per worker; after that it is refreshed in the background while the old copy keeps being served. If OpenRouter can't be reached, the registry models are still listed (a failed fetch is retried after 60 s).
+- Ids OpenRouter doesn't list are rejected with 400 while the catalog is available. When it is down, unlisted ids pass through to OpenRouter, which decides. Embeddings are not available through OpenRouter.
+- `OPENROUTER_MODEL_ALLOW` (optional, comma-separated globs such as `deepseek/*,anthropic/*,*:free`) limits which ids are listed and allowed; empty means all. The `:online`, `:nitro` and `:floor` variants (web search, provider sorting) are refused unless a pattern names them, e.g. `*:online`.
 - Without `OPENROUTER_API_KEY`, `openrouter/...` requests get `503 provider_not_configured` and nothing else changes.
 - A registry model whose `name` starts with `openrouter/` takes precedence over the passthrough.
-- Usage, cost (from OpenRouter's prices when LiteLLM has none) and metrics are recorded under the `openrouter/...` id.
+- Usage, cost (from OpenRouter's prices when LiteLLM has none; none for variable-priced models such as `openrouter/openrouter/auto`) and metrics are recorded under the `openrouter/...` id. Streaming requests, for every model, record approximate completion tokens and no cost.
+- Provider errors keep their status for every model: 400, 402 (no credits), 404, 413, 422 and 429 are passed through with the provider's message (keys stripped); other provider failures return 502. Streaming requests get these too when the error comes before the first chunk. 500 means a gateway bug.
 
 Check a deployment with `GATEWAY_KEY=<key> scripts/smoke_openrouter.sh https://llm.<DOMAIN>` (lists models, then one tiny chat call; `OPENROUTER_SMOKE_MODEL` picks the model).
 

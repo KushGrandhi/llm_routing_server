@@ -345,3 +345,218 @@ class TestUsageTracking:
         usage = client.get(f"/v1/usage?model={OR_DEEPSEEK}").get_json()
         assert usage["totals"]["requests"] == 1
         assert usage["totals"]["error_requests"] == 0
+
+
+class TestRetriesAndTimeouts:
+
+    def test_passthrough_has_no_retries_and_openrouter_timeout(self, client):
+        with patch("app.services.llm_router.litellm.completion",
+                   return_value=_chat_response()) as mock_completion:
+            client.post("/v1/chat/completions", json={"model": OR_DEEPSEEK, "messages": USER_MESSAGES})
+        call_kwargs = mock_completion.call_args.kwargs
+        assert call_kwargs["num_retries"] == 0
+        assert call_kwargs["timeout"] == 110
+
+    def test_streaming_has_no_retries(self, client):
+        with patch("app.services.llm_router.litellm.completion",
+                   return_value=iter([_stream_chunk("Hi", finish_reason="stop")])) as mock_completion:
+            client.post("/v1/chat/completions", json={
+                "model": OR_DEEPSEEK, "messages": USER_MESSAGES, "stream": True,
+            }).get_data()
+        assert mock_completion.call_args.kwargs["num_retries"] == 0
+        assert mock_completion.call_args.kwargs["timeout"] == 110
+
+    def test_timeout_from_env_and_listed(self, monkeypatch, tmp_path, catalog_get):
+        monkeypatch.setenv("OPENROUTER_TIMEOUT_SECONDS", "280")
+        client = _make_app(monkeypatch, tmp_path).test_client()
+        entry = next(m for m in client.get("/v1/models").get_json()["data"] if m["id"] == OR_DEEPSEEK)
+        assert entry["timeout_seconds"] == 280
+        with patch("app.services.llm_router.litellm.completion",
+                   return_value=_chat_response()) as mock_completion:
+            client.post("/v1/chat/completions", json={"model": OR_DEEPSEEK, "messages": USER_MESSAGES})
+        assert mock_completion.call_args.kwargs["timeout"] == 280
+
+
+def _upstream_error(status_code, message="upstream said no"):
+    return litellm.APIError(
+        status_code=status_code, message=message, llm_provider="openrouter",
+        model="deepseek/deepseek-chat",
+    )
+
+
+class TestUpstreamErrorMapping:
+
+    @pytest.mark.parametrize("upstream_error, expected_status", [
+        (_upstream_error(402, "Insufficient credits"), 402),
+        (litellm.NotFoundError("No endpoints found for x", "openrouter", "x"), 404),
+        (litellm.RateLimitError("Rate limit exceeded", "openrouter", "x"), 429),
+        (litellm.BadRequestError("bad tools schema", "x", "openrouter"), 400),
+        (_upstream_error(413, "too large"), 413),
+        (_upstream_error(422, "unprocessable"), 422),
+        (litellm.AuthenticationError("bad key", "openrouter", "x"), 502),
+        (litellm.InternalServerError("boom", "openrouter", "x"), 502),
+        (litellm.ServiceUnavailableError("down", "openrouter", "x"), 502),
+    ])
+    def test_upstream_status_is_mapped(self, client, upstream_error, expected_status):
+        with patch("app.services.llm_router.litellm.completion", side_effect=upstream_error):
+            response = client.post("/v1/chat/completions", json={
+                "model": OR_DEEPSEEK, "messages": USER_MESSAGES,
+            })
+        assert response.status_code == expected_status
+        error = response.get_json()["error"]
+        assert set(error) == {"message", "type", "code"}
+        assert error["code"] == "provider_error"
+
+    def test_upstream_message_passes_through_without_secrets(self, client):
+        with patch("app.services.llm_router.litellm.completion",
+                   side_effect=_upstream_error(402, "Insufficient credits for key or-test-key")):
+            response = client.post("/v1/chat/completions", json={
+                "model": OR_DEEPSEEK, "messages": USER_MESSAGES,
+            })
+        message = response.get_json()["error"]["message"]
+        assert "Insufficient credits" in message
+        assert "or-test-key" not in message
+
+    def test_gateway_bug_is_still_500(self, client):
+        with patch("app.services.llm_router.litellm.completion", side_effect=RuntimeError("oops")):
+            response = client.post("/v1/chat/completions", json={
+                "model": OR_DEEPSEEK, "messages": USER_MESSAGES,
+            })
+        assert response.status_code == 500
+        assert response.get_json()["error"]["code"] == "internal_error"
+
+    def test_registry_models_map_too(self, client):
+        with patch("app.services.llm_router.litellm.completion",
+                   side_effect=litellm.RateLimitError("slow down", "gemini", "gemini-flash")):
+            response = client.post("/v1/chat/completions", json={
+                "model": "gemini-flash", "messages": USER_MESSAGES,
+            })
+        assert response.status_code == 429
+
+    def test_streaming_error_before_first_chunk_gets_status(self, client):
+        with patch("app.services.llm_router.litellm.completion",
+                   side_effect=_upstream_error(402, "Insufficient credits")):
+            response = client.post("/v1/chat/completions", json={
+                "model": OR_DEEPSEEK, "messages": USER_MESSAGES, "stream": True,
+            })
+        assert response.status_code == 402
+        assert response.get_json()["error"]["code"] == "provider_error"
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class TestCatalogRefresh:
+
+    @pytest.fixture
+    def clock(self):
+        fake_clock = _FakeClock()
+        with patch("app.services.openrouter.time.monotonic", fake_clock):
+            yield fake_clock
+
+    def test_expired_catalog_served_stale_while_refreshing(self, monkeypatch, tmp_path, clock):
+        import threading
+        refreshed_payload = {"data": CATALOG_PAYLOAD["data"] + [
+            {"id": "new/model", "name": "New", "context_length": 1, "pricing": {}}]}
+        release_refresh = threading.Event()
+
+        def slow_refresh(*args, **kwargs):
+            assert release_refresh.wait(5)
+            return _catalog_response(refreshed_payload)
+
+        with patch("app.services.openrouter.httpx.get", return_value=_catalog_response()):
+            app = _make_app(monkeypatch, tmp_path)
+            client = app.test_client()
+            assert "openrouter/new/model" not in _ids(client.get("/v1/models"))
+
+        clock.now += 3601  # past the 1 h TTL
+        with patch("app.services.openrouter.httpx.get", side_effect=slow_refresh) as mock_get:
+            # Answers at once with the stale copy while the refresh is blocked
+            stale_ids = _ids(client.get("/v1/models"))
+            assert OR_DEEPSEEK in stale_ids and "openrouter/new/model" not in stale_ids
+            client.get("/v1/models")  # a second request does not start another refresh
+            release_refresh.set()
+            assert app.llm_router.openrouter_catalog.wait_for_refresh(5)
+            assert mock_get.call_count == 1
+        assert "openrouter/new/model" in _ids(client.get("/v1/models"))
+
+    def test_failed_fetch_waits_for_retry_window(self, monkeypatch, tmp_path, clock):
+        with patch("app.services.openrouter.httpx.get",
+                   side_effect=httpx.ConnectError("down")) as mock_get:
+            client = _make_app(monkeypatch, tmp_path).test_client()
+            client.get("/v1/models")
+            client.get("/v1/models")
+            assert mock_get.call_count == 1  # inside the retry window: no new fetch
+        clock.now += 61
+        with patch("app.services.openrouter.httpx.get", return_value=_catalog_response()) as mock_get:
+            assert OR_DEEPSEEK in _ids(client.get("/v1/models"))
+            assert mock_get.call_count == 1
+
+    def test_fetch_uses_bounded_timeout(self, client, catalog_get):
+        client.get("/v1/models")
+        timeout = catalog_get.call_args.kwargs["timeout"]
+        assert isinstance(timeout, httpx.Timeout)
+        assert timeout.connect == 5 and timeout.read == 10
+
+
+class TestVariantsAndPricing:
+
+    def test_dynamic_variant_rejected_without_explicit_allow(self, client):
+        with patch("app.services.llm_router.litellm.completion") as mock_completion:
+            response = client.post("/v1/chat/completions", json={
+                "model": OR_DEEPSEEK + ":online", "messages": USER_MESSAGES,
+            })
+        assert response.status_code == 400
+        assert ":online" in response.get_json()["error"]["message"]
+        mock_completion.assert_not_called()
+
+    def test_wildcard_allow_does_not_enable_variant(self, monkeypatch, tmp_path, catalog_get):
+        client = _make_app(monkeypatch, tmp_path, allow="deepseek/*").test_client()
+        response = client.post("/v1/chat/completions", json={
+            "model": OR_DEEPSEEK + ":nitro", "messages": USER_MESSAGES,
+        })
+        assert response.status_code == 400
+
+    def test_dynamic_variant_allowed_when_named(self, monkeypatch, tmp_path, catalog_get):
+        client = _make_app(monkeypatch, tmp_path, allow="deepseek/*:online").test_client()
+        with patch("app.services.llm_router.litellm.completion",
+                   return_value=_chat_response()) as mock_completion:
+            response = client.post("/v1/chat/completions", json={
+                "model": OR_DEEPSEEK + ":online", "messages": USER_MESSAGES,
+            })
+        assert response.status_code == 200
+        assert mock_completion.call_args.kwargs["model"] == OR_DEEPSEEK + ":online"
+
+    def test_catalog_free_variant_needs_no_explicit_allow(self, client):
+        with patch("app.services.llm_router.litellm.completion", return_value=_chat_response()):
+            response = client.post("/v1/chat/completions", json={
+                "model": "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+                "messages": USER_MESSAGES,
+            })
+        assert response.status_code == 200
+
+    def test_negative_price_means_no_cost(self, monkeypatch, tmp_path):
+        payload = {"data": [{"id": "openrouter/auto", "name": "Auto Router",
+                             "pricing": {"prompt": "-1", "completion": "-1"}}]}
+        with patch("app.services.openrouter.httpx.get", return_value=_catalog_response(payload)), \
+             patch("app.services.llm_router.litellm.completion", return_value=_chat_response()), \
+             patch("app.services.llm_router.completion_cost", side_effect=Exception("unmapped")):
+            client = _make_app(monkeypatch, tmp_path).test_client()
+            response = client.post("/v1/chat/completions", json={
+                "model": "openrouter/openrouter/auto", "messages": USER_MESSAGES,
+            })
+        assert response.status_code == 200
+        assert "cost_usd" not in response.get_json()["usage"]
+
+    def test_empty_id_reported_before_allowlist(self, monkeypatch, tmp_path, catalog_get):
+        client = _make_app(monkeypatch, tmp_path, allow="deepseek/*").test_client()
+        response = client.post("/v1/chat/completions", json={
+            "model": "openrouter/", "messages": USER_MESSAGES,
+        })
+        assert response.status_code == 400
+        assert "needs an OpenRouter model id" in response.get_json()["error"]["message"]

@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import re
 import time
 
 from flask import Blueprint, request, jsonify, Response, current_app, stream_with_context
 
+from app.config.settings import get_gateway_settings
 from app.middleware.auth_middleware import require_api_key_authentication
 from app.services.metrics_service import metrics_service
 from app.services.openrouter import ProviderNotConfiguredError
@@ -35,6 +37,45 @@ PASSTHROUGH_PARAMETERS = {
     "logit_bias",           # Token biasing
     "parallel_tool_calls",  # Parallel function calls
 }
+
+
+# Upstream client errors passed through to the caller with their status;
+# anything else from a provider (401/403 = our key, 5xx, ...) becomes 502
+PASSTHROUGH_UPSTREAM_STATUSES = {400, 402, 404, 413, 422, 429}
+UPSTREAM_ERROR_TYPES = {
+    400: "invalid_request_error",
+    402: "insufficient_quota",
+    404: "not_found_error",
+    413: "invalid_request_error",
+    422: "invalid_request_error",
+    429: "rate_limit_error",
+}
+_SECRET_PATTERN = re.compile(r"(sk-[A-Za-z0-9_\-]{8,}|Bearer\s+\S+)")
+_SECRET_SETTING_NAMES = (
+    "openai_api_key", "anthropic_api_key", "gemini_api_key", "groq_api_key",
+    "huggingface_api_key", "openrouter_api_key",
+)
+
+
+def _redact_secrets(message: str) -> str:
+    """Strip configured keys and key-shaped strings from a provider message."""
+    gateway_settings = get_gateway_settings()
+    secrets = [getattr(gateway_settings, name, None) for name in _SECRET_SETTING_NAMES]
+    secrets += (gateway_settings.gateway_api_keys or "").split(",")
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret.strip()) >= 8:
+            message = message.replace(secret.strip(), "[redacted]")
+    return _SECRET_PATTERN.sub("[redacted]", message)
+
+
+def _upstream_error_status(error: Exception):
+    """HTTP status for a provider (LiteLLM) error, or None for gateway bugs."""
+    upstream_status = getattr(error, "status_code", None)
+    if not isinstance(upstream_status, int) or isinstance(upstream_status, bool):
+        return None
+    if upstream_status in PASSTHROUGH_UPSTREAM_STATUSES:
+        return upstream_status
+    return 502
 
 
 def _get_api_key_hash() -> str:
@@ -211,6 +252,24 @@ def create_chat_completion():
         }), 400
     
     except Exception as unexpected_error:
+        upstream_status = _upstream_error_status(unexpected_error)
+        if upstream_status is not None:
+            upstream_message = _redact_secrets(str(unexpected_error))
+            _log_error_request(
+                current_app.usage_tracker,
+                model_name,
+                upstream_status,
+                upstream_message,
+                request_start_time
+            )
+            return jsonify({
+                "error": {
+                    "message": upstream_message,
+                    "type": UPSTREAM_ERROR_TYPES.get(upstream_status, "upstream_error"),
+                    "code": "provider_error"
+                }
+            }), upstream_status
+
         _log_error_request(
             current_app.usage_tracker,
             model_name,
@@ -310,21 +369,24 @@ def _handle_streaming_response(
     
     effective_model = model_name or llm_router_service.default_model_name
     additional_params = additional_params or {}
+
+    # Opened before the response starts: a provider error before the first
+    # chunk (no credits, rate limit, unknown id) raises here and gets a real
+    # HTTP status from the caller instead of a 200 with an error event
+    stream_generator = llm_router_service.generate_chat_completion(
+        messages=messages_list,
+        model=model_name,
+        temperature=temperature_value,
+        max_tokens=max_tokens_value,
+        stream=True,
+        **additional_params
+    )
     
     def generate_sse_stream():
         """Generator for SSE streaming."""
         total_completion_tokens = 0
         
         try:
-            stream_generator = llm_router_service.generate_chat_completion(
-                messages=messages_list,
-                model=model_name,
-                temperature=temperature_value,
-                max_tokens=max_tokens_value,
-                stream=True,
-                **additional_params
-            )
-            
             for chunk_data in stream_generator:
                 # Count tokens (approximate for streaming)
                 content = chunk_data.get("choices", [{}])[0].get("delta", {}).get("content", "")
@@ -360,7 +422,7 @@ def _handle_streaming_response(
         except Exception as stream_error:
             error_payload = {
                 "error": {
-                    "message": str(stream_error),
+                    "message": _redact_secrets(str(stream_error)),
                     "type": "stream_error"
                 }
             }

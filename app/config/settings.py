@@ -36,6 +36,12 @@ class GatewaySettings(BaseSettings):
         description="Comma-separated globs limiting which openrouter/ ids are "
                     "listed and allowed, e.g. 'deepseek/*,anthropic/*'; empty = all"
     )
+    # Passthrough models get no retries (each attempt may be billed), so one
+    # attempt must finish inside gunicorn's worker timeout (GUNICORN_TIMEOUT)
+    openrouter_timeout_seconds: int = Field(
+        default=110,
+        description="Timeout for openrouter/ passthrough requests; keep below GUNICORN_TIMEOUT"
+    )
     
     # Cache Settings
     cache_enabled: bool = Field(default=True, description="Enable response caching")

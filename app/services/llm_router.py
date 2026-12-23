@@ -2,6 +2,7 @@
 
 import itertools
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any, Generator, Optional, Union
@@ -15,8 +16,10 @@ from app.services.openrouter import (
     OPENROUTER_PREFIX,
     OpenRouterCatalog,
     ProviderNotConfiguredError,
+    dynamic_variant,
     is_allowed,
     is_openrouter_model,
+    is_variant_explicitly_allowed,
     openrouter_cost_from_pricing,
     parse_allow_patterns,
 )
@@ -46,6 +49,7 @@ class LLMRouterService:
         self.global_fallback_models: list[str] = []
         self.gateway_settings = get_gateway_settings()
         self.openrouter_catalog = OpenRouterCatalog()
+        self._warn_if_openrouter_timeout_too_long()
         
         # Configure LiteLLM settings
         litellm.drop_params = True  # Drop unsupported params instead of erroring
@@ -151,6 +155,23 @@ class LLMRouterService:
         allow_setting = getattr(self.gateway_settings, "openrouter_model_allow", "")
         return parse_allow_patterns(allow_setting if isinstance(allow_setting, str) else "")
 
+    @property
+    def openrouter_timeout_seconds(self) -> int:
+        timeout_seconds = getattr(self.gateway_settings, "openrouter_timeout_seconds", None)
+        return timeout_seconds if isinstance(timeout_seconds, int) else 110
+
+    def _warn_if_openrouter_timeout_too_long(self):
+        gunicorn_timeout = os.environ.get("GUNICORN_TIMEOUT", "")
+        if (
+            self.openrouter_api_key
+            and gunicorn_timeout.isdigit()
+            and self.openrouter_timeout_seconds >= int(gunicorn_timeout)
+        ):
+            logger.warning(
+                f"OPENROUTER_TIMEOUT_SECONDS ({self.openrouter_timeout_seconds}) is not "
+                f"below GUNICORN_TIMEOUT ({gunicorn_timeout}); slow requests may be cut off"
+            )
+
     def _openrouter_models_list(self) -> list[dict]:
         """OpenRouter's catalog as /v1/models entries (empty if off or unreachable)."""
         if not self.openrouter_api_key:
@@ -172,7 +193,7 @@ class LLMRouterService:
                 "is_default": model_name == self.default_model_name,
                 "has_fallbacks": False,
                 "cache_enabled": False,
-                "timeout_seconds": self.gateway_settings.default_timeout_seconds,
+                "timeout_seconds": self.openrouter_timeout_seconds,
                 "description": extra_fields.get("name") or "",
                 "openrouter": extra_fields,
             })
@@ -194,17 +215,25 @@ class LLMRouterService:
                 f"Model '{requested_model}' needs OpenRouter, which is not "
                 f"configured on this gateway (OPENROUTER_API_KEY is not set)"
             )
-        if not is_allowed(requested_model, self.openrouter_allow_patterns):
-            raise ValueError(
-                f"Model '{requested_model}' is not allowed by OPENROUTER_MODEL_ALLOW"
-            )
         bare_id = requested_model[len(OPENROUTER_PREFIX):]
         if not bare_id:
             raise ValueError("Model 'openrouter/' needs an OpenRouter model id after the prefix")
+        allow_patterns = self.openrouter_allow_patterns
+        if not is_allowed(requested_model, allow_patterns):
+            raise ValueError(
+                f"Model '{requested_model}' is not allowed by OPENROUTER_MODEL_ALLOW"
+            )
+        variant = dynamic_variant(requested_model)
+        if not is_variant_explicitly_allowed(requested_model, allow_patterns):
+            raise ValueError(
+                f"Model '{requested_model}': the ':{variant}' variant is only allowed "
+                f"when an OPENROUTER_MODEL_ALLOW pattern names it (e.g. '*:{variant}')"
+            )
         # Reject ids OpenRouter doesn't list, when the catalog is available;
         # if it can't be fetched, let OpenRouter itself decide
+        catalog_id = bare_id[:-len(variant) - 1] if variant else bare_id
         catalog = self.openrouter_catalog.get_models(self.openrouter_api_key)
-        if catalog is not None and bare_id not in catalog:
+        if catalog is not None and catalog_id not in catalog:
             raise ValueError(
                 f"Model '{requested_model}' not found on OpenRouter "
                 f"(see GET /v1/models for openrouter/ ids)"
@@ -219,6 +248,10 @@ class LLMRouterService:
             "cache_enabled": False,
             # The client picked this exact model: never answer from another
             "passthrough": True,
+            # No retries: each attempt may be billed, and one attempt must
+            # finish inside gunicorn's worker timeout
+            "max_retries": 0,
+            "timeout_seconds": self.openrouter_timeout_seconds,
         }
     
     def _resolve_model_identifier(
@@ -433,6 +466,7 @@ class LLMRouterService:
             if is_openrouter_model(model_identifier):
                 # LiteLLM has no prices for most OpenRouter ids; use the
                 # catalog's (cache only, never fetches here)
+                # (none for :online/:nitro/:floor ids: their price differs)
                 catalog_entry = self.openrouter_catalog.cached_entry(
                     model_identifier[len(OPENROUTER_PREFIX):]
                 ) or {}

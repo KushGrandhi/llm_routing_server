@@ -21,7 +21,6 @@ def setup_test_environment():
     yield
 
 
-
 @pytest.fixture(autouse=True)
 def block_openrouter_network():
     """No test may reach openrouter.ai; tests that need the catalog patch this again."""
