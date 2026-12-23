@@ -27,6 +27,15 @@ class GatewaySettings(BaseSettings):
     gemini_api_key: Optional[str] = Field(default=None)
     groq_api_key: Optional[str] = Field(default=None)
     huggingface_api_key: Optional[str] = Field(default=None)
+
+    # OpenRouter passthrough: any `openrouter/<id>` model, no registry entry
+    # needed. Unset key = feature off.
+    openrouter_api_key: Optional[str] = Field(default=None)
+    openrouter_model_allow: str = Field(
+        default="",
+        description="Comma-separated globs limiting which openrouter/ ids are "
+                    "listed and allowed, e.g. 'deepseek/*,anthropic/*'; empty = all"
+    )
     
     # Cache Settings
     cache_enabled: bool = Field(default=True, description="Enable response caching")

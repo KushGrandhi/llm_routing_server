@@ -11,6 +11,15 @@ import litellm
 from litellm import completion_cost
 
 from app.config.settings import get_gateway_settings
+from app.services.openrouter import (
+    OPENROUTER_PREFIX,
+    OpenRouterCatalog,
+    ProviderNotConfiguredError,
+    is_allowed,
+    is_openrouter_model,
+    openrouter_cost_from_pricing,
+    parse_allow_patterns,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -36,6 +45,7 @@ class LLMRouterService:
         self.default_model_name: Optional[str] = None
         self.global_fallback_models: list[str] = []
         self.gateway_settings = get_gateway_settings()
+        self.openrouter_catalog = OpenRouterCatalog()
         
         # Configure LiteLLM settings
         litellm.drop_params = True  # Drop unsupported params instead of erroring
@@ -126,7 +136,90 @@ class LLMRouterService:
                 ),
                 "description": model_config.get("description", "")
             })
+        models_list.extend(self._openrouter_models_list())
         return models_list
+
+    # ------------------------------------------------------------------ OpenRouter
+
+    @property
+    def openrouter_api_key(self) -> Optional[str]:
+        api_key = getattr(self.gateway_settings, "openrouter_api_key", None)
+        return api_key if isinstance(api_key, str) and api_key else None
+
+    @property
+    def openrouter_allow_patterns(self) -> list[str]:
+        allow_setting = getattr(self.gateway_settings, "openrouter_model_allow", "")
+        return parse_allow_patterns(allow_setting if isinstance(allow_setting, str) else "")
+
+    def _openrouter_models_list(self) -> list[dict]:
+        """OpenRouter's catalog as /v1/models entries (empty if off or unreachable)."""
+        if not self.openrouter_api_key:
+            return []
+        catalog = self.openrouter_catalog.get_models(self.openrouter_api_key) or {}
+        allow_patterns = self.openrouter_allow_patterns
+        entries = []
+        for bare_id, extra_fields in catalog.items():
+            model_name = f"{OPENROUTER_PREFIX}{bare_id}"
+            if model_name in self.available_models:
+                continue  # a registry entry with this name is already listed
+            if not is_allowed(model_name, allow_patterns):
+                continue
+            entries.append({
+                "id": model_name,
+                "mode": CHAT_MODE,
+                "provider": "openrouter",
+                "model_id": model_name,
+                "is_default": model_name == self.default_model_name,
+                "has_fallbacks": False,
+                "cache_enabled": False,
+                "timeout_seconds": self.gateway_settings.default_timeout_seconds,
+                "description": extra_fields.get("name") or "",
+                "openrouter": extra_fields,
+            })
+        return entries
+
+    def _openrouter_model_config(self, requested_model: str, mode: str) -> dict:
+        """
+        Synthesized config for an `openrouter/<id>` model with no registry
+        entry. Raises ProviderNotConfiguredError without OPENROUTER_API_KEY,
+        ValueError for embeddings, disallowed or unknown ids.
+        """
+        if mode != CHAT_MODE:
+            raise ValueError(
+                f"Model '{requested_model}': OpenRouter passthrough supports "
+                f"chat only, not '{mode}' requests"
+            )
+        if not self.openrouter_api_key:
+            raise ProviderNotConfiguredError(
+                f"Model '{requested_model}' needs OpenRouter, which is not "
+                f"configured on this gateway (OPENROUTER_API_KEY is not set)"
+            )
+        if not is_allowed(requested_model, self.openrouter_allow_patterns):
+            raise ValueError(
+                f"Model '{requested_model}' is not allowed by OPENROUTER_MODEL_ALLOW"
+            )
+        bare_id = requested_model[len(OPENROUTER_PREFIX):]
+        if not bare_id:
+            raise ValueError("Model 'openrouter/' needs an OpenRouter model id after the prefix")
+        # Reject ids OpenRouter doesn't list, when the catalog is available;
+        # if it can't be fetched, let OpenRouter itself decide
+        catalog = self.openrouter_catalog.get_models(self.openrouter_api_key)
+        if catalog is not None and bare_id not in catalog:
+            raise ValueError(
+                f"Model '{requested_model}' not found on OpenRouter "
+                f"(see GET /v1/models for openrouter/ ids)"
+            )
+        return {
+            "name": requested_model,
+            "mode": CHAT_MODE,
+            "provider": "openrouter",
+            "model_id": requested_model,
+            # Off like the anchor chat routes: "regenerate" should not
+            # return the cached answer
+            "cache_enabled": False,
+            # The client picked this exact model: never answer from another
+            "passthrough": True,
+        }
     
     def _resolve_model_identifier(
         self,
@@ -146,6 +239,12 @@ class LLMRouterService:
         if not requested_model:
             requested_model = self.default_model_name
         
+        if (
+            requested_model not in self.available_models
+            and is_openrouter_model(requested_model)
+        ):
+            return requested_model, self._openrouter_model_config(requested_model, mode)
+
         if requested_model not in self.available_models:
             available_names = list(self.available_models.keys())
             raise ValueError(
@@ -181,6 +280,8 @@ class LLMRouterService:
         model itself (a model falling back to itself only adds latency).
         """
         fallback_names = []
+        if model_config.get("passthrough"):
+            return fallback_names
         candidate_names = (
             list(model_config.get("fallbacks", []))
             + list(self.global_fallback_models)
@@ -231,6 +332,9 @@ class LLMRouterService:
             if api_base_url:
                 call_kwargs["api_base"] = api_base_url
                 call_kwargs["api_key"] = model_config.get("api_key", "not-needed")
+
+        if model_config.get("provider") == "openrouter" and self.openrouter_api_key:
+            call_kwargs["api_key"] = self.openrouter_api_key
 
         return call_kwargs
 
@@ -326,6 +430,17 @@ class LLMRouterService:
             cost_value = completion_cost(completion_response=response)
             return round(cost_value, 6)
         except Exception as cost_error:
+            if is_openrouter_model(model_identifier):
+                # LiteLLM has no prices for most OpenRouter ids; use the
+                # catalog's (cache only, never fetches here)
+                catalog_entry = self.openrouter_catalog.cached_entry(
+                    model_identifier[len(OPENROUTER_PREFIX):]
+                ) or {}
+                cost_value = openrouter_cost_from_pricing(
+                    catalog_entry.get("pricing"), getattr(response, "usage", None)
+                )
+                if cost_value is not None:
+                    return cost_value
             logger.debug(f"Could not calculate cost for {model_identifier}: {cost_error}")
             return None
     

@@ -20,3 +20,15 @@ def setup_test_environment():
     os.environ["LOG_LEVEL"] = "WARNING"
     yield
 
+
+
+@pytest.fixture(autouse=True)
+def block_openrouter_network():
+    """No test may reach openrouter.ai; tests that need the catalog patch this again."""
+    from unittest.mock import patch
+
+    def _refuse(*args, **kwargs):
+        raise RuntimeError("network access to OpenRouter is disabled in tests")
+
+    with patch("app.services.openrouter.httpx.get", side_effect=_refuse):
+        yield

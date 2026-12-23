@@ -195,6 +195,28 @@ They never fall back to another model, because vectors from different models can
 | `text-embedding-3-small` | OpenAI | Embeddings |
 | `gemini-embedding` | Google | Embeddings |
 | `qwen3-embedding`, `bge-m3` | Self-hosted (Ollama, vLLM, TEI, ...) | Open-weight embeddings |
+| `openrouter/<vendor>/<model>` | OpenRouter | Any model on OpenRouter, no config needed |
+
+### OpenRouter models
+
+With `OPENROUTER_API_KEY` set, every chat model on [OpenRouter](https://openrouter.ai/models) works through the gateway as `openrouter/<OpenRouter id>`, without a registry entry:
+
+```python
+client.chat.completions.create(
+    model="openrouter/deepseek/deepseek-chat",   # or "openrouter/anthropic/claude-sonnet-4.5", ...
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+```
+
+- Streaming and tool calls work as with any other model. There are no fallbacks (you get the model you asked for) and no response cache.
+- `GET /v1/models` appends OpenRouter's catalog as `openrouter/...` entries with an extra `openrouter` field (`name`, `context_length`, `pricing`, modalities, `max_completion_tokens`, `supported_parameters`) for model pickers. The catalog is fetched on first use and cached for an hour per worker; if OpenRouter can't be reached, the registry models are still listed and requests still pass through.
+- Ids OpenRouter doesn't list are rejected with 400. Embeddings are not available through OpenRouter.
+- `OPENROUTER_MODEL_ALLOW` (optional, comma-separated globs such as `deepseek/*,anthropic/*,*:free`) limits which ids are listed and allowed; empty means all.
+- Without `OPENROUTER_API_KEY`, `openrouter/...` requests get `503 provider_not_configured` and nothing else changes.
+- A registry model whose `name` starts with `openrouter/` takes precedence over the passthrough.
+- Usage, cost (from OpenRouter's prices when LiteLLM has none) and metrics are recorded under the `openrouter/...` id.
+
+Check a deployment with `GATEWAY_KEY=<key> scripts/smoke_openrouter.sh https://llm.<DOMAIN>` (lists models, then one tiny chat call; `OPENROUTER_SMOKE_MODEL` picks the model).
 
 ---
 
@@ -265,7 +287,7 @@ POST /v1/embeddings
 GET /v1/models
 ```
 
-Returns all available models with their configurations.
+Returns all available models with their configurations, plus OpenRouter's catalog as `openrouter/...` entries when `OPENROUTER_API_KEY` is set. `GET /v1/models/<id>` returns one model (ids may contain slashes).
 
 ### Health Check
 
@@ -289,6 +311,8 @@ OPENAI_API_KEY=sk-...
 ANTHROPIC_API_KEY=sk-ant-...
 GEMINI_API_KEY=...
 GROQ_API_KEY=gsk_...
+OPENROUTER_API_KEY=sk-or-...        # optional: every OpenRouter model as openrouter/<id>
+OPENROUTER_MODEL_ALLOW=             # optional globs, e.g. deepseek/*,anthropic/*
 
 # Gateway authentication (for your apps/customers)
 GATEWAY_API_KEYS=key1,key2,key3

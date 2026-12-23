@@ -12,7 +12,9 @@ models_blueprint = Blueprint("models", __name__)
 @require_api_key_authentication
 def list_available_models():
     """
-    List all available models in the gateway.
+    List all available models in the gateway: the registry, plus
+    OpenRouter's catalog as `openrouter/<id>` entries when OPENROUTER_API_KEY
+    is set.
     
     Returns:
         List of model objects with id, provider, and metadata.
@@ -67,7 +69,8 @@ def reload_model_configuration():
         }), 500
 
 
-@models_blueprint.route("/models/<model_name>", methods=["GET"])
+# <path:...> so ids with slashes (openrouter/<vendor>/<model>) resolve too
+@models_blueprint.route("/models/<path:model_name>", methods=["GET"])
 @require_api_key_authentication
 def get_model_details(model_name: str):
     """

@@ -8,6 +8,7 @@ from flask import Blueprint, request, jsonify, Response, current_app, stream_wit
 
 from app.middleware.auth_middleware import require_api_key_authentication
 from app.services.metrics_service import metrics_service
+from app.services.openrouter import ProviderNotConfiguredError
 
 
 chat_blueprint = Blueprint("chat", __name__)
@@ -122,28 +123,36 @@ def create_chat_completion():
         # Validate the model before any response starts, so streaming
         # requests get a 400 instead of a 200 that breaks mid-stream
         model_error_message = None
+        model_error_status, model_error_type, model_error_code = (
+            400, "invalid_request_error", "invalid_model"
+        )
         if model_name is not None and not isinstance(model_name, str):
             model_error_message = "model must be a string"
         else:
             try:
                 llm_router_service._resolve_model_identifier(model_name)
+            except ProviderNotConfiguredError as unconfigured_error:
+                model_error_message = str(unconfigured_error)
+                model_error_status, model_error_type, model_error_code = (
+                    503, "service_unavailable_error", "provider_not_configured"
+                )
             except ValueError as unknown_model_error:
                 model_error_message = str(unknown_model_error)
         if model_error_message is not None:
             _log_error_request(
                 usage_tracker_service,
                 str(model_name),
-                400,
+                model_error_status,
                 model_error_message,
                 request_start_time
             )
             return jsonify({
                 "error": {
                     "message": model_error_message,
-                    "type": "invalid_request_error",
-                    "code": "invalid_model"
+                    "type": model_error_type,
+                    "code": model_error_code
                 }
-            }), 400
+            }), model_error_status
 
         # Track active requests
         effective_model = model_name or llm_router_service.default_model_name
