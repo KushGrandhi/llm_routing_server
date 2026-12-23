@@ -7,6 +7,11 @@
 #   infer the provider for some bare Claude IDs.
 # - unsupported_params: current Claude models reject `temperature`; the gateway strips it.
 # - cache_enabled is OFF for chat models: with caching on, "regenerate" returns the same answer.
+# - pricing: USD per million tokens, overriding LiteLLM's price map (Anthropic list prices,
+#   2026-12; cache_write is the 5-minute write, 1.25x input). Keys: prompt, completion,
+#   cache_read, cache_write, long_context_threshold (prompt tokens), long_prompt, long_completion.
+# - adaptive_thinking: Claude 5.5 models reject thinking budget_tokens, so reasoning_effort is
+#   sent as adaptive thinking with output_config.effort.
 
 models:
   # ---------------------------------------------------------------------------- Claude
@@ -14,6 +19,9 @@ models:
     provider: "anthropic"
     model_id: "anthropic/claude-haiku-5-5"
     unsupported_params: ["temperature"]
+    adaptive_thinking: true
+    pricing: {prompt: 0.10, completion: 0.50, cache_read: 0.01, cache_write: 0.125,
+              long_context_threshold: 100000, long_prompt: 0.50, long_completion: 2.50}
     timeout_seconds: 120
     max_retries: 1
     cache_enabled: false
@@ -23,6 +31,8 @@ models:
     provider: "anthropic"
     model_id: "anthropic/claude-sonnet-5-5"
     unsupported_params: ["temperature"]
+    adaptive_thinking: true
+    pricing: {prompt: 2.00, completion: 10.00, cache_read: 0.10, cache_write: 2.50}
     timeout_seconds: 300
     max_retries: 1
     cache_enabled: false
@@ -32,6 +42,8 @@ models:
     provider: "anthropic"
     model_id: "anthropic/claude-opus-5-5"
     unsupported_params: ["temperature"]
+    adaptive_thinking: true
+    pricing: {prompt: 4.00, completion: 20.00, cache_read: 0.20, cache_write: 5.00}
     timeout_seconds: 300
     max_retries: 1
     cache_enabled: false

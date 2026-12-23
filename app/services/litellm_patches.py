@@ -5,7 +5,6 @@ import importlib
 import logging
 
 import tiktoken
-from litellm.types.utils import Usage
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +45,11 @@ def _keep_openrouter_usage(chunk_parser):
     def parser_keeping_usage(self, chunk):
         parsed = chunk_parser(self, chunk)
         if isinstance(chunk.get("usage"), dict):
-            parsed.usage = Usage(**chunk["usage"])
+            try:
+                from litellm.types.utils import Usage
+                parsed.usage = Usage(**chunk["usage"])
+            except Exception as usage_error:  # keep the unpatched parse
+                logger.warning(f"OpenRouter stream usage not kept: {usage_error}")
         return parsed
 
     parser_keeping_usage._gateway_keeps_usage = True

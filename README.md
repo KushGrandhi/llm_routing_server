@@ -255,11 +255,17 @@ POST /v1/chat/completions
 | `temperature` | float | No | Randomness (0-2, default: 0.7) |
 | `max_tokens` | int | No | Max response length |
 | `stream` | bool | No | Enable streaming (default: false) |
-| `stream_options` | object | No | `{"include_usage": true}`: the stream ends with a chunk carrying `usage` (with `cost_usd` when known) |
-| `reasoning_effort` | string | No | `low` / `medium` / `high` (sent to OpenRouter as `reasoning.effort`) |
-| `thinking` | object | No | Anthropic extended thinking, e.g. `{"type": "enabled", "budget_tokens": 2048}` |
+| `stream_options` | object | No | Only `include_usage` is kept. `{"include_usage": true}`: the stream ends with a chunk carrying `usage` (with `cost_usd`) |
+| `reasoning_effort` | string | No | `low` / `medium` / `high`. Sent to OpenRouter as `reasoning.effort`, and to models with `adaptive_thinking: true` as adaptive thinking with `output_config.effort` |
+| `thinking` | object | No | Anthropic only (dropped for other providers, fallbacks included). `type` is `enabled` (with `budget_tokens` up to `MAX_THINKING_BUDGET_TOKENS`, default 64000), `disabled` or `adaptive` |
 
 Reasoning comes back as `reasoning_content` (and, for Anthropic, signed `thinking_blocks`) on the message, or on stream deltas. In tool loops, send `thinking_blocks` back on the assistant message; Anthropic requires them.
+
+The gateway always asks providers for streamed usage, so streams are logged with real tokens and cost; the usage chunk reaches the client only with `include_usage`.
+
+**A missing `cost_usd` or a `null` pricing means the price is unknown, never that the request was free.** Cost comes from the provider's reported cost (OpenRouter), then the model's `pricing` override in the config, then OpenRouter's catalog, then LiteLLM's bundled price map (`LITELLM_LOCAL_MODEL_COST_MAP=True`, set in the Dockerfile: no fetch at startup).
+
+`pricing` override in `config/models.yaml`, USD per million tokens: `prompt`, `completion`, optional `cache_read` (default `prompt`), `cache_write` (default 1.25x `prompt`), and a long-context tier `long_context_threshold` (prompt tokens, cache included), `long_prompt`, `long_completion`.
 
 ### Embeddings
 
@@ -281,7 +287,7 @@ POST /v1/embeddings
 GET /v1/models
 ```
 
-Returns all available models with their configurations (plus OpenRouter's catalog when enabled). Each has `pricing` (`{prompt, completion}` in USD per token, from LiteLLM or OpenRouter's catalog; `null` when unknown), for estimating cost when a response has no `cost_usd`. `GET /v1/models/<id>` works for ids with slashes.
+Returns all available models with their configurations (plus OpenRouter's catalog when enabled). Each has `pricing` in USD per token (`{prompt, completion}`, plus `cache_read`, `cache_write` and the long-context tier when the config sets them; `long_context_threshold` is in tokens), from the config, OpenRouter's catalog or LiteLLM; `null` means unknown, never free. `GET /v1/models/<id>` works for ids with slashes.
 
 ### Health Check
 

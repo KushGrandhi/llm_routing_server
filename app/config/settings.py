@@ -31,6 +31,7 @@ class GatewaySettings(BaseSettings):
     openrouter_api_key: Optional[str] = Field(default=None)
     openrouter_model_allow: str = Field(default="", description="Globs, e.g. 'deepseek/*,*:free'; empty = all")
     openrouter_timeout_seconds: int = Field(default=110, description="Keep below GUNICORN_TIMEOUT")
+    max_thinking_budget_tokens: int = Field(default=64000, description="Cap on thinking.budget_tokens")
     
     # Cache Settings
     cache_enabled: bool = Field(default=True, description="Enable response caching")

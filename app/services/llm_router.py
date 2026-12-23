@@ -23,6 +23,42 @@ EMBEDDING_MODE = "embedding"
 MODEL_MODES = {CHAT_MODE, EMBEDDING_MODE}
 
 
+def _override_rates(pricing: dict, prompt_tokens: int = 0) -> dict:
+    """USD per million tokens from a model's config `pricing`, for a request
+    with `prompt_tokens` input tokens (cache reads and writes included).
+    Above long_context_threshold, input-side rates scale with long_prompt."""
+    rates = {
+        "prompt": pricing["prompt"],
+        "completion": pricing["completion"],
+        "cache_read": pricing.get("cache_read", pricing["prompt"]),
+        "cache_write": pricing.get("cache_write", pricing["prompt"] * 1.25),
+    }
+    threshold = pricing.get("long_context_threshold")
+    if threshold and prompt_tokens > threshold:
+        input_factor = pricing.get("long_prompt", pricing["prompt"]) / pricing["prompt"] if pricing["prompt"] else 1
+        rates = {key: rate * input_factor for key, rate in rates.items()}
+        rates["completion"] = pricing.get("long_completion", pricing["completion"])
+    return rates
+
+
+def _cost_from_override(pricing: dict, usage) -> float:
+    """Cost from config `pricing`. LiteLLM counts cache reads inside
+    prompt_tokens and Anthropic cache writes outside them."""
+    def count(source, field):
+        return getattr(source, field, None) or 0
+    cache_read = (count(usage, "cache_read_input_tokens")
+                  or count(getattr(usage, "prompt_tokens_details", None), "cached_tokens"))
+    cache_write = count(usage, "cache_creation_input_tokens")
+    prompt_tokens = count(usage, "prompt_tokens")
+    rates = _override_rates(pricing, prompt_tokens + cache_write)
+    return round((
+        (prompt_tokens - cache_read) * rates["prompt"]
+        + cache_read * rates["cache_read"]
+        + cache_write * rates["cache_write"]
+        + count(usage, "completion_tokens") * rates["completion"]
+    ) / 1e6, 6)
+
+
 class LLMRouterService:
     """Service for routing requests to different LLM providers via LiteLLM."""
     
@@ -102,6 +138,13 @@ class LLMRouterService:
                         f"Model '{model_name}' has unknown mode "
                         f"'{model_config.get('mode')}'; expected one of {sorted(MODEL_MODES)}"
                     )
+                pricing = model_config.get("pricing")
+                if pricing is not None and not all(
+                    isinstance(pricing, dict) and isinstance(pricing.get(key), (int, float))
+                    for key in ("prompt", "completion")
+                ):
+                    logger.warning(f"Model '{model_name}': pricing needs numeric prompt and completion; ignored")
+                    model_config.pop("pricing")
                 self.available_models[model_name] = model_config
         
         self.default_model_name = config_data.get("default_model")
@@ -160,6 +203,13 @@ class LLMRouterService:
     def _model_pricing(model_config: dict) -> Optional[dict]:
         """USD per token {prompt, completion}, for clients estimating cost
         when a response has no cost_usd; None when unknown."""
+        if model_config.get("pricing"):
+            rates = _override_rates(model_config["pricing"])
+            for key in ("long_context_threshold", "long_prompt", "long_completion"):
+                if key in model_config["pricing"]:
+                    rates[key] = model_config["pricing"][key]
+            return {key: value if key == "long_context_threshold" else value / 1e6
+                    for key, value in rates.items()}
         if "openrouter" in model_config:
             return openrouter.per_token_prices(model_config["openrouter"].get("pricing"))
         if model_config.get("provider") == "custom_openai":
@@ -288,19 +338,6 @@ class LLMRouterService:
                 fallback_names.append(candidate_name)
         return fallback_names
 
-    def _build_fallback_model_list(
-        self,
-        model_config: dict,
-        primary_model_name: Optional[str] = None
-    ) -> list[str]:
-        """Build list of fallback model IDs for LiteLLM."""
-        fallback_model_ids = []
-        for fallback_name in self._fallback_model_names(model_config, primary_model_name):
-            fallback_id, _ = self._resolve_model_identifier(fallback_name)
-            if fallback_id not in fallback_model_ids:
-                fallback_model_ids.append(fallback_id)
-        return fallback_model_ids
-
     def _base_call_kwargs(self, litellm_model_id: str, model_config: dict) -> dict:
         """LiteLLM kwargs shared by chat and embeddings: timeout, cache, endpoint."""
         call_kwargs = {
@@ -381,71 +418,93 @@ class LLMRouterService:
         # Add any extra params
         completion_kwargs.update(additional_params)
 
+        # Always ask for the final usage chunk: logging and cost need it
+        completion_kwargs.pop("stream_options", None)
+        if stream:
+            completion_kwargs["stream_options"] = {"include_usage": True}
+
         # With drop_params, the pinned LiteLLM drops `thinking` for Claude
         # models after 3.7, and `reasoning_effort` for OpenRouter (whose own
-        # param is `reasoning`)
-        if model_config.get("provider") == "anthropic" and "thinking" in completion_kwargs:
-            completion_kwargs["allowed_openai_params"] = ["thinking"]
-        if model_config.get("provider") == "openrouter" and "reasoning_effort" in completion_kwargs:
-            completion_kwargs["reasoning"] = {"effort": completion_kwargs.pop("reasoning_effort")}
-            completion_kwargs["allowed_openai_params"] = ["reasoning"]
+        # param is `reasoning`). It maps reasoning_effort to budget_tokens,
+        # which Claude 5.5 models reject: `adaptive_thinking` models get
+        # adaptive thinking with output_config.effort instead.
+        provider = model_config.get("provider")
+        if provider == "anthropic":
+            if model_config.get("adaptive_thinking") and "reasoning_effort" in completion_kwargs:
+                completion_kwargs.setdefault("thinking", {"type": "adaptive"})
+                completion_kwargs["output_config"] = {"effort": completion_kwargs.pop("reasoning_effort")}
+            allowed_params = [p for p in ("thinking", "output_config") if p in completion_kwargs]
+            if allowed_params:
+                completion_kwargs["allowed_openai_params"] = allowed_params
+        else:
+            # Anthropic's parameter: never sent to another provider (fallbacks)
+            completion_kwargs.pop("thinking", None)
+            if provider == "openrouter" and "reasoning_effort" in completion_kwargs:
+                completion_kwargs["reasoning"] = {"effort": completion_kwargs.pop("reasoning_effort")}
+                completion_kwargs["allowed_openai_params"] = ["reasoning"]
 
         return self._drop_unsupported_params(model_name, model_config, completion_kwargs)
 
-    def _open_stream_with_fallbacks(self, candidates: list[tuple[str, dict]]):
+    def _complete_with_fallbacks(self, candidates: list[tuple[str, str, dict]], build_kwargs, stream: bool):
         """
-        Open a streaming completion, trying each (model_name, kwargs)
-        candidate in order.
+        Call LiteLLM for each (model_name, litellm_model_id, model_config)
+        candidate in order, with that model's own kwargs, until one answers.
 
-        LiteLLM's built-in `fallbacks` breaks sync streaming in the pinned
-        version ('async_generator' object has no attribute '__next__'), so
-        streaming fallbacks are handled here instead. A candidate counts as
-        successful once its first chunk arrives; errors after that point are
-        not retried, because part of the answer has already been sent.
+        LiteLLM's built-in `fallbacks` reuse the primary's kwargs (e.g.
+        Anthropic's `thinking` sent to Gemini) and break sync streaming in the
+        pinned version, so the gateway walks the chain itself. A stream counts
+        as answered once its first chunk arrives; errors after that are not
+        retried, because part of the answer has already been sent.
 
-        Returns (chunk iterator, LiteLLM model id of the candidate used).
+        Returns (response or chunk iterator, litellm_model_id, model_config)
+        of the candidate that answered.
         """
         last_error = None
-        for candidate_name, candidate_kwargs in candidates:
+        for candidate_name, litellm_model_id, model_config in candidates:
             try:
-                chunk_iterator = iter(litellm.completion(**candidate_kwargs))
-                first_chunk = next(chunk_iterator)
-            except StopIteration:
-                return iter(()), candidate_kwargs["model"]
-            except Exception as stream_error:
-                last_error = stream_error
+                result = litellm.completion(**build_kwargs(candidate_name, litellm_model_id, model_config))
+                if stream:
+                    chunk_iterator = iter(result)
+                    try:
+                        result = itertools.chain([next(chunk_iterator)], chunk_iterator)
+                    except StopIteration:
+                        result = iter(())
+                return result, litellm_model_id, model_config
+            except Exception as completion_error:
+                last_error = completion_error
                 logger.warning(
-                    f"Streaming via '{candidate_name}' failed before first "
-                    f"chunk, trying next fallback: {stream_error}"
+                    f"'{candidate_name}' failed before answering, "
+                    f"trying next fallback: {completion_error}"
                 )
-                continue
-            return itertools.chain([first_chunk], chunk_iterator), candidate_kwargs["model"]
 
         raise last_error
     
     def _calculate_request_cost(
         self,
         response,
-        model_identifier: str
+        model_identifier: str,
+        model_config: Optional[dict] = None
     ) -> Optional[float]:
-        """The provider's reported cost (OpenRouter), else LiteLLM's prices,
-        else OpenRouter's catalog prices."""
-        reported_cost = getattr(getattr(response, "usage", None), "cost", None)
+        """The provider's reported cost (OpenRouter), else the model's config
+        `pricing`, else OpenRouter's catalog prices (OpenRouter's own, fresher
+        than LiteLLM's), else LiteLLM's prices. None when unknown."""
+        usage = getattr(response, "usage", None)
+        reported_cost = getattr(usage, "cost", None)
         if type(reported_cost) in (int, float):
             return round(reported_cost, 6)
+        if (model_config or {}).get("pricing") and usage is not None:
+            return _cost_from_override(model_config["pricing"], usage)
+        if model_identifier.startswith(openrouter.PREFIX):
+            # The cached catalog (never fetches here)
+            raw = (self.openrouter_catalog.models or {}).get(
+                model_identifier[len(openrouter.PREFIX):]
+            ) or {}
+            cost_value = openrouter.cost_from_pricing(raw.get("pricing"), usage)
+            if cost_value is not None:
+                return cost_value
         try:
-            cost_value = completion_cost(completion_response=response)
-            return round(cost_value, 6)
+            return round(completion_cost(completion_response=response), 6)
         except Exception as cost_error:
-            if model_identifier.startswith(openrouter.PREFIX):
-                # LiteLLM has no prices for most OpenRouter ids: use the
-                # cached catalog's (never fetches here)
-                raw = (self.openrouter_catalog.models or {}).get(
-                    model_identifier[len(openrouter.PREFIX):]
-                ) or {}
-                cost_value = openrouter.cost_from_pricing(raw.get("pricing"), response.usage)
-                if cost_value is not None:
-                    return cost_value
             logger.debug(f"Could not calculate cost for {model_identifier}: {cost_error}")
             return None
     
@@ -478,59 +537,31 @@ class LLMRouterService:
         requested_model_name = model or self.default_model_name
         litellm_model_id, model_config = self._resolve_model_identifier(model)
 
-        completion_kwargs = self._build_completion_kwargs(
-            requested_model_name,
-            litellm_model_id,
-            model_config,
-            messages,
-            temperature,
-            max_tokens,
-            stream,
-            additional_params
-        )
-
-        fallback_names = self._fallback_model_names(model_config, requested_model_name)
-
-        if stream:
-            # Streaming: the gateway walks the fallback chain itself, building
-            # full per-model kwargs (api_base, unsupported_params, ...).
-            stream_candidates = [(requested_model_name, completion_kwargs)]
-            for fallback_name in fallback_names:
-                fallback_id, fallback_config = self._resolve_model_identifier(fallback_name)
-                stream_candidates.append((
-                    fallback_name,
-                    self._build_completion_kwargs(
-                        fallback_name,
-                        fallback_id,
-                        fallback_config,
-                        messages,
-                        temperature,
-                        max_tokens,
-                        True,
-                        additional_params
-                    )
-                ))
-
-            return self._stream_response_generator(
-                *self._open_stream_with_fallbacks(stream_candidates),
-                requested_model_name
+        def build_kwargs(candidate_name, candidate_id, candidate_config):
+            return self._build_completion_kwargs(
+                candidate_name, candidate_id, candidate_config, messages,
+                temperature, max_tokens, stream, additional_params
             )
 
-        # Non-streaming: LiteLLM's built-in fallbacks work fine here
-        fallback_model_ids = self._build_fallback_model_list(
-            model_config, requested_model_name
-        )
-        if fallback_model_ids:
-            completion_kwargs["fallbacks"] = fallback_model_ids
+        candidates = [(requested_model_name, litellm_model_id, model_config)]
+        for fallback_name in self._fallback_model_names(model_config, requested_model_name):
+            candidates.append((fallback_name, *self._resolve_model_identifier(fallback_name)))
 
-        response = litellm.completion(**completion_kwargs)
+        response, answered_model_id, answered_config = self._complete_with_fallbacks(
+            candidates, build_kwargs, stream
+        )
+        if stream:
+            return self._stream_response_generator(
+                response, answered_model_id, answered_config, requested_model_name
+            )
 
         request_duration_ms = int((time.time() - request_start_time) * 1000)
 
         return self._format_completion_response(
             response,
             requested_model_name,
-            litellm_model_id,
+            answered_model_id,
+            answered_config,
             request_duration_ms
         )
     
@@ -538,6 +569,7 @@ class LLMRouterService:
         self,
         stream_response,
         litellm_model_id: str,
+        model_config: dict,
         model_name: str
     ) -> Generator[dict, None, None]:
         """Generate streaming response chunks."""
@@ -583,11 +615,12 @@ class LLMRouterService:
                     "finish_reason": choice.finish_reason
                 }] if choice else []
             }
-            # Only present when the client set stream_options.include_usage
+            # The final chunk (stream_options.include_usage is always sent)
             if getattr(chunk, "usage", None):
                 chunk_data["usage"] = self._usage_data(
                     litellm.ModelResponse(model=litellm_model_id, usage=chunk.usage),
-                    litellm_model_id
+                    litellm_model_id,
+                    model_config
                 )
             yield chunk_data
 
@@ -600,7 +633,7 @@ class LLMRouterService:
             if getattr(message, field, None)
         }
 
-    def _usage_data(self, response, litellm_model_id: str) -> dict:
+    def _usage_data(self, response, litellm_model_id: str, model_config: Optional[dict] = None) -> dict:
         """OpenAI usage fields plus cost_usd (when known)."""
         usage = response.usage
         usage_data = {
@@ -608,7 +641,7 @@ class LLMRouterService:
             "completion_tokens": usage.completion_tokens if usage else 0,
             "total_tokens": usage.total_tokens if usage else 0,
         }
-        cost_usd = self._calculate_request_cost(response, litellm_model_id)
+        cost_usd = self._calculate_request_cost(response, litellm_model_id, model_config)
         if cost_usd is not None:
             usage_data["cost_usd"] = cost_usd
         return usage_data
@@ -618,10 +651,11 @@ class LLMRouterService:
         response,
         model_name: str,
         litellm_model_id: str,
+        model_config: dict,
         latency_milliseconds: int
     ) -> dict:
         """Format the completion response with cost and metadata."""
-        usage_data = self._usage_data(response, litellm_model_id)
+        usage_data = self._usage_data(response, litellm_model_id, model_config)
         
         # Build message object with all possible fields
         response_message = response.choices[0].message
@@ -744,7 +778,9 @@ class LLMRouterService:
             "prompt_tokens": prompt_tokens,
             "total_tokens": (getattr(usage, "total_tokens", 0) or prompt_tokens) if usage else 0,
         }
-        cost_usd = self._calculate_request_cost(response, litellm_model_id)
+        cost_usd = self._calculate_request_cost(
+            response, litellm_model_id, self.available_models.get(model_name)
+        )
         if cost_usd is not None:
             usage_data["cost_usd"] = cost_usd
 

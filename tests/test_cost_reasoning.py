@@ -7,8 +7,10 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import httpx
+import litellm
 import pytest
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.openrouter.chat.transformation import OpenRouterChatCompletionStreamingHandler
 
 from app import create_flask_application
 from app.services.llm_router import LLMRouterService
@@ -19,8 +21,11 @@ CATALOG = {"data": [
     {"id": "deepseek/deepseek-r1", "name": "R1", "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
     {"id": "openrouter/auto", "name": "Auto", "pricing": {"prompt": "-1", "completion": "-1"}},
 ]}
-# LiteLLM's prices for anthropic/claude-haiku-5-5: 1e-07 in, 5e-07 out per token
-HAIKU_COST = round(100 * 1e-07 + 50 * 5e-07, 6)
+# config/anchor pricing for claude-haiku-5-5, USD per million tokens: 0.10 in, 0.50 out,
+# cache read 0.01, cache write 0.125; above 100K prompt tokens 0.50 in, 2.50 out
+HAIKU_COST = round((100 * 0.10 + 50 * 0.50) / 1e6, 6)
+HAIKU_CACHED_COST = round((100 * 0.10 + 1000 * 0.01 + 200 * 0.125 + 50 * 0.50) / 1e6, 6)
+CACHE_USAGE = {"cache_read_input_tokens": 1000, "cache_creation_input_tokens": 200}
 
 ANTHROPIC_STREAM = [
     {"type": "message_start", "message": {
@@ -73,10 +78,14 @@ def provider():
     """Fake provider HTTP: set `.stream` (SSE events) or `.reply` (JSON); read `.sent`."""
     fake = MagicMock(sent=None)
 
+    fake.fail_models = ()
+
     def post(self, url, data=None, json=None, headers=None, stream=False, **kwargs):
         import json as json_module
         fake.sent = json_module.loads(data) if data else json
         request = httpx.Request("POST", url)
+        if fake.sent["model"] in fake.fail_models:
+            return httpx.Response(500, json={"error": {"message": "down"}}, request=request)
         if not stream:
             return httpx.Response(200, json=fake.reply, request=request)
         if "anthropic" in url:
@@ -92,6 +101,16 @@ def provider():
 def _chat(client, model, **body):
     return client.post("/v1/chat/completions", json={
         "model": model, "messages": [{"role": "user", "content": "q"}], **body})
+
+
+def _anthropic_stream(**usage):
+    start = {**ANTHROPIC_STREAM[0], "message": {**ANTHROPIC_STREAM[0]["message"],
+                                                "usage": {**ANTHROPIC_STREAM[0]["message"]["usage"], **usage}}}
+    return [start, *ANTHROPIC_STREAM[1:]]
+
+
+def _anthropic_reply(**usage):
+    return {**ANTHROPIC_REPLY, "usage": {**ANTHROPIC_REPLY["usage"], **usage}}
 
 
 def _sse(response):
@@ -132,17 +151,67 @@ def test_anthropic_stream_thinking_round_trip_and_usage_cost(client, provider):
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["cost_usd"]) == (100, 50, HAIKU_COST)
 
 
-def test_stream_without_include_usage_has_no_usage_chunk(client, provider):
+def test_stream_usage_always_requested_but_only_sent_when_asked(client, provider):
     provider.stream = ANTHROPIC_STREAM
-    chunks = _sse(_chat(client, "claude-haiku", stream=True))
+    chunks = _sse(_chat(client, "claude-haiku", stream=True, stream_options={"include_usage": False}))
     assert not any("usage" in c for c in chunks)
-    assert "stream_options" not in provider.sent
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    logged = client.application.usage_tracker.log_request.call_args.kwargs
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["cost_usd"]) == (100, 50, HAIKU_COST)
 
 
-def test_anthropic_non_stream_reasoning_effort(client, provider):
+def test_stream_cache_tokens_priced(client, provider):
+    provider.stream = _anthropic_stream(**CACHE_USAGE)
+    chunks = _sse(_chat(client, "claude-haiku", stream=True, stream_options={"include_usage": True}))
+    assert chunks[-1]["usage"]["cost_usd"] == HAIKU_CACHED_COST
+
+
+def test_non_stream_cache_tokens_priced(client, provider):
+    provider.reply = _anthropic_reply(**CACHE_USAGE)
+    assert _chat(client, "claude-haiku").get_json()["usage"]["cost_usd"] == HAIKU_CACHED_COST
+
+
+def test_haiku_long_context_tier(client, provider):
+    provider.reply = _anthropic_reply(input_tokens=150_000)
+    cost = _chat(client, "claude-haiku").get_json()["usage"]["cost_usd"]
+    assert cost == round((150_000 * 0.50 + 50 * 2.50) / 1e6, 6)
+
+
+def test_non_stream_fallback_priced_as_the_model_that_answered(client, provider):
+    provider.reply = ANTHROPIC_REPLY
+    provider.fail_models = ("claude-sonnet-5-5",)
+    body = _chat(client, "claude-sonnet").get_json()
+    assert provider.sent["model"] == "claude-haiku-5-5"
+    assert body["usage"]["cost_usd"] == HAIKU_COST
+    assert body["gateway_metadata"]["provider_model"] == "anthropic/claude-haiku-5-5"
+
+
+def test_thinking_not_sent_to_non_anthropic_fallback(client):
+    client.application.llm_router.global_fallback_models = ["gemini-flash"]
+    reply = litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "ok"}}],
+                                  usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
+    with patch("litellm.completion", side_effect=[RuntimeError("claude down"), reply]) as completion:
+        response = _chat(client, "claude-haiku", thinking={"type": "adaptive"})
+    assert response.status_code == 200
+    first, second = (call.kwargs for call in completion.call_args_list)
+    assert first["thinking"] == {"type": "adaptive"} and first["allowed_openai_params"] == ["thinking"]
+    assert second["model"] == "gemini/gemini-3.8-flash"
+    assert "thinking" not in second and "allowed_openai_params" not in second
+
+
+def test_null_price_means_unknown(client, provider):
+    provider.stream = [{**chunk, "model": "openrouter/auto"} for chunk in OPENROUTER_STREAM]
+    chunks = _sse(_chat(client, "openrouter/openrouter/auto", stream=True,
+                        stream_options={"include_usage": True}))
+    assert chunks[-1]["usage"]["prompt_tokens"] == 10 and "cost_usd" not in chunks[-1]["usage"]
+
+
+def test_anthropic_non_stream_reasoning_effort_is_adaptive(client, provider):
     provider.reply = ANTHROPIC_REPLY
     body = _chat(client, "claude-haiku", reasoning_effort="low").get_json()
-    assert provider.sent["thinking"]["type"] == "enabled"
+    # Claude 5.5 models reject budget_tokens: adaptive thinking, effort in output_config
+    assert provider.sent["thinking"] == {"type": "adaptive"}
+    assert provider.sent["output_config"] == {"effort": "low"}
     message = body["choices"][0]["message"]
     assert message["content"] == "hi" and message["reasoning_content"] == "hmm"
     assert message["thinking_blocks"] == [{"type": "thinking", "thinking": "hmm", "signature": "SIG"}]
@@ -170,7 +239,55 @@ def test_openrouter_non_stream_prefers_reported_cost(client, provider):
 
 def test_models_carry_pricing(client):
     models = {m["id"]: m for m in client.get("/v1/models").get_json()["data"]}
-    assert models["claude-haiku"]["pricing"] == {"prompt": 1e-07, "completion": 5e-07}
+    assert models["claude-sonnet"]["pricing"] == pytest.approx(
+        {"prompt": 2e-06, "completion": 1e-05, "cache_read": 1e-07, "cache_write": 2.5e-06})
+    assert models["claude-opus"]["pricing"] == pytest.approx(
+        {"prompt": 4e-06, "completion": 2e-05, "cache_read": 2e-07, "cache_write": 5e-06})
+    assert models["claude-haiku"]["pricing"] == pytest.approx(
+        {"prompt": 1e-07, "completion": 5e-07, "cache_read": 1e-08, "cache_write": 1.25e-07,
+         "long_context_threshold": 100_000, "long_prompt": 5e-07, "long_completion": 2.5e-06})
+    assert models["gemini-flash"]["pricing"] is None  # not in LiteLLM's bundled map: unknown, not free
     assert models[R1]["pricing"] == {"prompt": 0.000001, "completion": 0.000002}
     assert models["openrouter/openrouter/auto"]["pricing"] is None
-    assert client.get("/v1/models/claude-haiku").get_json()["pricing"]["completion"] == 5e-07
+    assert client.get("/v1/models/claude-haiku").get_json()["pricing"]["completion"] == pytest.approx(5e-07)
+
+
+@pytest.mark.parametrize("extra", [
+    {"reasoning_effort": "max"},
+    {"thinking": {"type": "enabled"}},
+    {"thinking": {"type": "enabled", "budget_tokens": 10**9}},
+    {"thinking": {"type": "sometimes"}},
+    {"thinking": "on"},
+    {"stream_options": "yes"},
+])
+def test_reasoning_params_validated(client, provider, extra):
+    provider.reply = ANTHROPIC_REPLY
+    response = _chat(client, "claude-haiku", **extra)
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "invalid_parameter"
+    assert provider.sent is None
+
+
+def test_stream_options_keeps_only_include_usage(client, provider):
+    provider.stream = OPENROUTER_STREAM
+    chunks = _sse(_chat(client, R1, stream=True,
+                        stream_options={"include_usage": True, "include_obfuscation": True}))
+    assert provider.sent["stream_options"] == {"include_usage": True}
+    assert "usage" in chunks[-1]
+
+
+def test_openrouter_stream_requests_usage_even_when_not_asked(client, provider):
+    provider.stream = OPENROUTER_STREAM
+    chunks = _sse(_chat(client, R1, stream=True))
+    assert provider.sent["stream_options"] == {"include_usage": True}
+    assert not any("usage" in c for c in chunks)
+    assert client.application.usage_tracker.log_request.call_args.kwargs["cost_usd"] == 0.00005
+
+
+def test_openrouter_usage_patch_applied_and_falls_back(client):
+    parser = OpenRouterChatCompletionStreamingHandler.chunk_parser
+    assert parser._gateway_keeps_usage is True
+    chunk = {**OPENROUTER_STREAM[2], "usage": {"prompt_tokens": 10}}
+    with patch("litellm.types.utils.Usage", side_effect=TypeError("bad usage")):
+        parsed = parser(OpenRouterChatCompletionStreamingHandler(iter([]), sync_stream=True), chunk)
+    assert parsed.id == "g1"  # the unpatched parse, usage left out

@@ -4,7 +4,7 @@ flask-cors==4.0.0
 gunicorn==21.2.0
 
 # LLM Integration
-litellm>=1.40.0,<1.70.0  # Upper bound verified on Python 3.11 (the Docker image)
+litellm==1.69.3  # Pinned: app/services/litellm_patches.py patches its internals
 tenacity>=8.2
 
 # Configuration

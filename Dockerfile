@@ -6,6 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
+# LiteLLM's bundled price map; no fetch from GitHub at import
+ENV LITELLM_LOCAL_MODEL_COST_MAP=True
 
 # Create non-root user for security
 RUN groupadd --gid 1000 gateway && \

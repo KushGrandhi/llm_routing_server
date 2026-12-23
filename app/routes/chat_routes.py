@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+from typing import Optional
 
 from flask import Blueprint, request, jsonify, Response, current_app, stream_with_context
 
@@ -40,6 +41,8 @@ PASSTHROUGH_PARAMETERS = {
     "thinking",             # Anthropic extended thinking
     "stream_options",       # {"include_usage": true}: final usage chunk with cost_usd
 }
+REASONING_EFFORTS = {"low", "medium", "high"}
+THINKING_TYPES = {"enabled", "disabled", "adaptive"}
 
 
 # Provider (LiteLLM) error statuses passed through to the caller; any other
@@ -72,6 +75,25 @@ def _get_api_key_hash() -> str:
         # sha256, not hash(): hash() is randomized per process
         return hashlib.sha256(auth_header[7:].encode("utf-8")).hexdigest()[:32]
     return "anonymous"
+
+
+def _reasoning_parameter_error(params: dict) -> Optional[str]:
+    """Check reasoning_effort, thinking and stream_options (trimmed to
+    include_usage); the error message, or None when they are fine."""
+    if "reasoning_effort" in params and params["reasoning_effort"] not in REASONING_EFFORTS:
+        return f"reasoning_effort must be one of {sorted(REASONING_EFFORTS)}"
+    if "thinking" in params:
+        thinking, cap = params["thinking"], get_gateway_settings().max_thinking_budget_tokens
+        if not isinstance(thinking, dict) or thinking.get("type") not in THINKING_TYPES:
+            return f"thinking.type must be one of {sorted(THINKING_TYPES)}"
+        budget = thinking.get("budget_tokens")
+        if (thinking["type"] == "enabled" or budget is not None) and not (type(budget) is int and 0 < budget <= cap):
+            return f"thinking.budget_tokens must be an integer from 1 to {cap}"
+    if "stream_options" in params:
+        if not isinstance(params["stream_options"], dict):
+            return "stream_options must be an object"
+        params["stream_options"] = {"include_usage": params["stream_options"].get("include_usage") is True}
+    return None
 
 
 def _extract_additional_parameters(request_payload: dict) -> dict:
@@ -143,6 +165,15 @@ def create_chat_completion():
         
         # Extract additional parameters (response_format, tools, etc.)
         additional_params = _extract_additional_parameters(request_payload)
+        parameter_error = _reasoning_parameter_error(additional_params)
+        if parameter_error is not None:
+            return jsonify({
+                "error": {
+                    "message": parameter_error,
+                    "type": "invalid_request_error",
+                    "code": "invalid_parameter"
+                }
+            }), 400
         
         # Get services from app context
         llm_router_service = current_app.llm_router
@@ -338,6 +369,8 @@ def _handle_streaming_response(
     
     effective_model = model_name or llm_router_service.default_model_name
     additional_params = additional_params or {}
+    # Usage is always requested (for logging); the client sees it only if asked
+    send_usage = additional_params.get("stream_options", {}).get("include_usage", False)
 
     # Opened (up to the first chunk) before the response starts, so a
     # provider error there gets a real HTTP status instead of a 200
@@ -353,11 +386,15 @@ def _handle_streaming_response(
     def generate_sse_stream():
         """Generator for SSE streaming."""
         total_completion_tokens = 0
-        usage_data = {}  # the provider's, when stream_options.include_usage is set
+        usage_data = {}  # the provider's, from the final usage chunk
         
         try:
             for chunk_data in stream_generator:
                 usage_data = chunk_data.get("usage") or usage_data
+                if "usage" in chunk_data and not send_usage:
+                    chunk_data = {key: value for key, value in chunk_data.items() if key != "usage"}
+                    if not any(c["delta"] or c["finish_reason"] for c in chunk_data["choices"]):
+                        continue
                 # Count tokens (approximate for streaming)
                 content = (chunk_data["choices"] or [{}])[0].get("delta", {}).get("content", "")
                 if content:
